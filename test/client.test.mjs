@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
+import { createSessionToolsDescriptors } from '../lib/session-tools.js'
+import { DEFAULT_ALLOWED_TOOLS as HOST_DEFAULT_ALLOWED_TOOLS } from '../lib/tool-surface.js'
 
 const src = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
@@ -128,6 +130,10 @@ function mount(component, props) {
     get tree() {
       return owner.tree
     },
+    update(patch) {
+      props = { ...props, ...patch }
+      render()
+    },
     unmount() {
       for (const effect of owner.committed) {
         if (typeof effect?.cleanup === 'function') effect.cleanup()
@@ -148,12 +154,34 @@ function nodes(tree, out = []) {
   return out
 }
 
-function mountField(scope) {
-  const view = mount(mod.__test.SuperviseIntervalField, { scope, t })
+function mountField(scope, component = T.SuperviseIntervalField) {
+  const picker = mountPicker({ scopes: { main: fakeScope(), worker: fakeScope(), orch: scope } })
+  picker.open()
+  const child = mountPickerChild(picker.view, (node) => node.type === component)
+  const view = {
+    get tree() { return child.tree },
+    unmount() { child.unmount(); picker.view.unmount() },
+  }
   return {
     view,
-    input: () => nodes(view.tree).find((node) => node.type === 'input'),
-    alert: () => nodes(view.tree).find((node) => node.props?.role === 'alert'),
+    input: () => nodes(child.tree).find((node) => node.type === 'input'),
+    toggle: () => nodes(child.tree).find((node) => node.type === T.EnableSwitch),
+    alert: () => nodes(child.tree).find((node) => node.props?.role === 'alert'),
+  }
+}
+
+// Commit only the selected child. Pass fresh parent props before observing its output.
+function mountPickerChild(parent, select) {
+  const current = () => nodes(parent.tree).find(select)
+  let props = current().props
+  const child = mount(current().type, props)
+  return {
+    get tree() {
+      const next = current().props
+      if (next !== props) child.update(props = next)
+      return child.tree
+    },
+    unmount: child.unmount,
   }
 }
 
@@ -196,7 +224,7 @@ const fakeDocument = {
 const pointerDown = (target) => {
   for (const entry of [...fakeDocument.listeners]) entry.fn({ target })
 }
-vm.runInNewContext(src, {
+const clientRuntime = vm.createContext({
   window: fakeWindow,
   document: fakeDocument,
   // The field schedules its transient warning; tests drive the timer by hand.
@@ -207,10 +235,14 @@ vm.runInNewContext(src, {
   },
   clearTimeout: () => {},
 })
+vm.runInContext(src, clientRuntime)
 const T = mod.__test
 const t = (k) => k
 // Values built inside the vm context have another Object.prototype; compare them as plain JSON.
 const plain = (v) => JSON.parse(JSON.stringify(v))
+const fromWire = (value) => vm.runInContext(
+  `JSON.parse(${JSON.stringify(JSON.stringify(value))})`, clientRuntime,
+)
 
 test('route keys round-trip, including ids with slashes, and reject junk', () => {
   const key = T.routeKey('nexus-claude', 'claude/opus:5.5')
@@ -340,24 +372,37 @@ test('saveRoute surfaces a rejected write and a write that did not land', async 
   assert.equal(await T.saveRoute(dropped, T.MAIN.fields, { provider: 'p', model: 'm', effort: '' }, t), 'route.saveFailed')
 })
 
-test('apply puts the toggle in the left slot and the picker in input.right', () => {
+test('apply registers only the picker in input.right and keeps model catalog access', async () => {
   const regs = []
+  const dictionaries = []
   const ctx = {
     effect: (fn) => fn(),
-    locale: { register: () => {} },
+    locale: { register: (ns, translations) => dictionaries.push({ ns, translations }) },
     configForms: { get: (ns) => ({ ns }) },
-    remote: { commands: { execute: async () => ({ ok: true, value: 'x' }) }, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }) } },
+    remote: { session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }) } },
     slots: { inject: (_n, cb) => cb(), register: (opts, comp) => regs.push({ opts, comp }) },
   }
   mod.apply(ctx)
   assert.deepEqual(regs.map((r) => [r.opts.name, r.opts.id, r.opts.order]), [
-    ['conversation.input.left', 'orchestrator-plan-toggle', 20],
     ['conversation.input.right', 'orchestrator-route-picker', 11],
   ])
-  const props = regs[1].opts.inject('S1')
-  assert.deepEqual([props.scopes.main.ns, props.scopes.worker.ns, props.scopes.orch.ns], ['agent-default-model', 'orchestrator', 'orchestrator'])
-  assert.equal(props.setPlan, undefined)
-  assert.deepEqual(plain(mod.inject), ['slots', 'locale', 'remote', 'remote.commands', 'remote.session', 'configForms'])
+  const props = regs[0].opts.inject('S1')
+  assert.deepEqual([props.scopes.main.ns, props.scopes.worker.ns, props.scopes.orch.ns], [
+    'agent-default-model', 'orchestrator', 'orchestrator',
+  ])
+  assert.deepEqual(dictionaries.map(({ ns }) => ns), ['orchestrator'])
+  const { zh, en } = dictionaries[0].translations
+  const allowedKeys = (dictionary) => Object.keys(dictionary).filter((key) => key.startsWith('allowed.')).sort()
+  assert.deepEqual(allowedKeys(zh), allowedKeys(en))
+  for (const key of allowedKeys(en)) {
+    assert.ok(zh[key].trim(), `missing zh text for ${key}`)
+    assert.ok(en[key].trim(), `missing en text for ${key}`)
+  }
+  assert.match(zh['allowed.teamDisabled'], /调度模式下禁止主代理调用原生 Team 任务板工具/)
+  assert.match(en['allowed.teamDisabled'], /In dispatch mode, the main agent cannot call native Team task-board tools/)
+  assert.equal(regs[0].opts.locale, 'orchestrator')
+  assert.deepEqual(await props.loadCatalog(), { ok: true, value: { groups: [] } })
+  assert.deepEqual(plain(mod.inject), ['slots', 'locale', 'remote', 'remote.session', 'configForms'])
 })
 
 test('filterGroups matches provider names wholesale and model ids or names otherwise', () => {
@@ -486,7 +531,7 @@ test('a rejected interval write is caught and shown without crashing', async () 
   field.input().props.onChange({ target: { value: '900' } })
   await field.input().props.onBlur()
   assert.equal(scope.calls.length, 1)
-  assert.equal(field.alert().kids[0], 'supervise.saveFailed')
+  assert.equal(field.alert().kids[0], 'settings changed since it was read')
   assert.equal(field.input().props.value, '600')
 })
 
@@ -511,15 +556,7 @@ test('the interval field follows a value changed elsewhere', () => {
 
 // ---- The patrol notice count and the unlimited switch --------------------------------
 
-function mountCountField(scope) {
-  const view = mount(mod.__test.SuperviseCountField, { scope, t })
-  return {
-    view,
-    input: () => nodes(view.tree).find((node) => node.type === 'input'),
-    toggle: () => nodes(view.tree).find((node) => node.type === T.EnableSwitch),
-    alert: () => nodes(view.tree).find((node) => node.props?.role === 'alert'),
-  }
-}
+const mountCountField = (scope) => mountField(scope, T.SuperviseCountField)
 
 test('the patrol count field shows the stored value, or 3 when it is absent or malformed', () => {
   const cases = [
@@ -651,7 +688,7 @@ test('a rejected patrol count write is caught and shown without crashing', async
   field.input().props.onChange({ target: { value: '8' } })
   await field.input().props.onBlur()
   assert.equal(scope.calls.length, 1)
-  assert.equal(field.alert().kids[0], 'supervise.saveFailed')
+  assert.equal(field.alert().kids[0], 'settings changed since it was read')
   assert.equal(field.input().props.value, '3')
 })
 
@@ -721,7 +758,7 @@ test('a rejected unlimited write is reported and leaves the switch off', async (
   const field = mountCountField(scope)
   await field.toggle().props.onChange(true)
   assert.equal(scope.calls.length, 1)
-  assert.equal(field.alert().kids[0], 'supervise.saveFailed')
+  assert.equal(field.alert().kids[0], 'settings changed since it was read')
   assert.equal(field.toggle().props.checked, false)
   assert.equal(field.input().props.disabled, false)
 })
@@ -747,28 +784,102 @@ test('the patrol count hint disappears when its timer fires', async () => {
   assert.equal(field.alert(), undefined)
 })
 
+// ---- Worktree isolation -------------------------------------------------------------
+
+function mountWorktreeIsolation(scope) {
+  const panel = mountAllowed(scope)
+  panel.more().props.onClick()
+  const more = mountPickerChild(panel.picker, (node) => node.type === T.MoreSettingsPanel)
+  return {
+    view: { unmount() { more.unmount(); panel.view.unmount() } },
+    toggle: () => nodes(more.tree).find((node) => node.props?.field === 'worktreeIsolationEnabled'),
+    alert: () => nodes(more.tree).find((node) => node.props?.role === 'alert'),
+  }
+}
+
+test('the Worktree switch defaults on and persists boolean changes to the orchestrator scope', async () => {
+  const scope = fakeScope()
+  const field = mountWorktreeIsolation(scope)
+  assert.equal(field.toggle().props.label, 'worktreeIsolation.label')
+  assert.equal(field.toggle().props.checked, true)
+  assert.equal(field.toggle().props.disabled, false)
+  assert.equal(scope.calls.length, 0, 'a missing legacy field does not trigger a write')
+
+  await field.toggle().props.onChange(false)
+  assert.deepEqual(plain(scope.calls[0]), {
+    ops: [{ op: 'set', path: ['worktreeIsolationEnabled'], value: false }],
+    expected: 1,
+  })
+  assert.equal(field.toggle().props.checked, false)
+  assert.equal(scope.getSnapshot().value.worktreeIsolationEnabled, false)
+
+  await field.toggle().props.onChange(true)
+  assert.deepEqual(plain(scope.calls[1]), {
+    ops: [{ op: 'set', path: ['worktreeIsolationEnabled'], value: true }],
+    expected: 2,
+  })
+  assert.equal(field.toggle().props.checked, true)
+  assert.equal(scope.getSnapshot().value.worktreeIsolationEnabled, true)
+  assert.equal(field.alert(), undefined)
+  field.view.unmount()
+})
+
+test('the Worktree switch honors stored false and never writes in a read-only form', async () => {
+  const scope = fakeScope({ writable: false, initial: { worktreeIsolationEnabled: false } })
+  const field = mountWorktreeIsolation(scope)
+  assert.equal(field.toggle().props.checked, false)
+  assert.equal(field.toggle().props.disabled, true)
+  await field.toggle().props.onChange(true)
+  assert.equal(scope.calls.length, 0)
+  assert.equal(field.alert(), undefined)
+  field.view.unmount()
+})
+
+test('an unpersisted Worktree switch change reports failure without changing the shown value', async () => {
+  const scope = fakeScope({ drop: 'worktreeIsolationEnabled' })
+  const field = mountWorktreeIsolation(scope)
+  await field.toggle().props.onChange(false)
+  assert.equal(field.toggle().props.checked, true)
+  assert.equal(field.alert().kids[0], 'route.saveFailed')
+  field.view.unmount()
+})
+
 // ---- Allowed tools ------------------------------------------------------------------
 
-// The panel cannot ask the host for a tool catalog (the session remote has no such
-// method), so it re-declares the shipped whitelist. Reading the host constant out of the
-// source keeps the two copies honest without loading the host entry, whose packages
-// this test process does not install.
-const hostSource = fs.readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
-const hostListSource = /export const DEFAULT_ALLOWED_TOOLS = \[([\s\S]*?)\]/.exec(hostSource)
-// Strip `//` comments first: an apostrophe inside a comment ("the agent's surface")
-// would otherwise pair with a real string quote and skew the extraction.
-const hostListBody = hostListSource[1].replace(/\/\/[^\n]*/g, '')
-const HOST_DEFAULT_ALLOWED_TOOLS = [...hostListBody.matchAll(/'([^']+)'/g)].map((match) => match[1])
+// The bundled panel mirrors the host's shipped whitelist. Import the dependency-free
+// definition without loading the host entry or extracting string literals from its source.
 
 test('the bundled copy of the shipped whitelist matches the host constant', () => {
   assert.deepEqual(plain(T.DEFAULT_ALLOWED_TOOLS), HOST_DEFAULT_ALLOWED_TOOLS)
-  assert.equal(HOST_DEFAULT_ALLOWED_TOOLS.length, 12)
-  // The whitelist names the planning and delegation tools only: no file, search, shell or
-  // web tool may appear here, or the main agent could work on the repo by itself.
-  for (const name of ['delegate', 'orchestrate', 'send_message', 'interrupt_agent', 'todo_write', 'ask_user_question', 'compress']) {
+  assert.equal(HOST_DEFAULT_ALLOWED_TOOLS.length, 9)
+  // The whitelist keeps planning, delegation and worktree governance, not general repo or session history tools.
+  for (const name of [
+    'delegate',
+    'orchestrate',
+    'delegate_status',
+    'worktree_manage',
+    'send_message',
+    'interrupt_agent',
+    'todo_write',
+    'ask_user_question',
+    'compress',
+  ]) {
     assert.equal(HOST_DEFAULT_ALLOWED_TOOLS.includes(name), true, name)
   }
-  for (const name of ['read', 'edit', 'write', 'bash', 'subagent', 'workflow', 'ralph', 'decompress', 'search_context']) {
+  for (const name of [
+    'read',
+    'edit',
+    'write',
+    'bash',
+    'subagent',
+    'workflow',
+    'ralph',
+    'decompress',
+    'search_context',
+    // `wait_agent` is deliberately not shipped: the main agent dispatches and is woken by
+    // the completion notice instead of blocking on a wait.
+    'wait_agent',
+  ]) {
     assert.equal(HOST_DEFAULT_ALLOWED_TOOLS.includes(name), false, name)
   }
 })
@@ -830,7 +941,7 @@ test('an absent or empty catalog keeps the shipped rows', () => {
   assert.equal(T.ALLOW_KEY, 'allowedTools')
 })
 
-test('the default whitelist is the shipped twelve, and nothing else is checked', () => {
+test('the default whitelist is the nine shipped tools, and nothing else is checked', () => {
   const shipped = T.allowedSetOf({})
   assert.equal(shipped.size, HOST_DEFAULT_ALLOWED_TOOLS.length)
   for (const name of HOST_DEFAULT_ALLOWED_TOOLS) assert.equal(shipped.has(name), true, name)
@@ -839,8 +950,9 @@ test('the default whitelist is the shipped twelve, and nothing else is checked',
   assert.equal(shipped.has('mcp__demo__ping'), false)
 
   // A catalog name is not an allowance: only the stored whitelist decides.
-  const withCatalog = T.allowedSetOf({ toolCatalog: ['read', 'mcp__demo__ping'] })
+  const withCatalog = T.allowedSetOf({ toolCatalog: ['read', 'mcp__demo__ping', 'session_event_read'] })
   assert.equal(withCatalog.has('read'), false)
+  assert.equal(withCatalog.has('session_event_read'), false)
   assert.equal(withCatalog.size, HOST_DEFAULT_ALLOWED_TOOLS.length)
 })
 
@@ -858,7 +970,7 @@ test('an explicit whitelist replaces the default, the empty array included', () 
   assert.equal(T.allowedSetOf({ allowedTools: 'not-a-list' }).size, HOST_DEFAULT_ALLOWED_TOOLS.length)
 })
 
-test('checking exactly the shipped twelve stores nothing, so the default applies again', () => {
+test('checking exactly the nine shipped tools stores nothing, so the default applies again', () => {
   // The stored value is only the difference from the shipped whitelist: a full default set
   // is written as `unset`, so a later default change still reaches an untouched profile.
   assert.deepEqual(plain(T.allowOps(HOST_DEFAULT_ALLOWED_TOOLS)), [{ op: 'unset', path: ['allowedTools'] }])
@@ -973,13 +1085,31 @@ test('the switch draws a focus ring only while focused', () => {
 })
 
 /** Mount the allowed-tools column and expose the nodes the tests reach for. */
-function mountAllowed(scope) {
-  const view = mount(T.AllowedToolsPanel, { scope, t })
-  const rows = () => nodes(view.tree).filter((node) => node.type === 'label')
+function mountAllowed(scope, props = {}, existingPicker) {
+  const picker = existingPicker ?? mountPicker({
+    sessionId: undefined, ...props,
+    scopes: { main: fakeScope(), worker: fakeScope(), orch: scope },
+  }).view
+  if (!existingPicker) picker.tree.kids[0].props.onClick()
+  const child = mountPickerChild(picker, (node) => node.type === T.AllowedToolsPanel)
+  const view = {
+    get tree() { return child.tree },
+    update: picker.update,
+    unmount() { child.unmount(); picker.unmount() },
+  }
+  const rows = () => nodes(view.tree).filter((node) => node.type === 'label' && node.props?.['data-tool'])
+  const box = (name) => rows().find((row) => row.props['data-tool'] === name).kids[0]
+  const sessionRow = () => view.tree.kids[0]
+  const session = () => {
+    const control = nodes(sessionRow()).find((node) => node.type === T.EnableSwitch)
+    return nodes(mountSwitch(control.props).view.tree).find((node) => node.props?.role === 'switch')
+  }
+  const alert = () => nodes(picker.tree).concat(nodes(view.tree)).find((node) => node.props?.role === 'alert')?.kids[0]
   const search = () => nodes(view.tree).find((node) => node.props?.['data-search'] === 'allowed-tools')
-  const button = () => nodes(view.tree).find((node) => node.type === 'button')
+  const button = () => view.tree.kids[2].kids[1]
+  const more = () => nodes(sessionRow()).find((node) => node.props?.['data-action'] === 'more-settings')
   const text = () => nodes(view.tree).map((node) => node.kids?.[0]).filter((kid) => typeof kid === 'string')
-  return { view, rows, search, button, text }
+  return { picker, view, rows, box, sessionRow, session, alert, search, button, more, text }
 }
 
 test('the column is headed Allowed Tools and lists one checked row per shipped tool', () => {
@@ -997,7 +1127,7 @@ test('the column is headed Allowed Tools and lists one checked row per shipped t
   assert.equal(first.kids[0].type, 'input')
   assert.equal(first.kids[1].type, 'span')
   assert.equal(first.kids[0].props.type, 'checkbox')
-  // A checked box means "allowed for the main agent": the shipped twelve start checked.
+  // A checked box means "allowed for the main agent": the nine shipped tools start checked.
   assert.equal(first.kids[0].props.checked, true)
   assert.equal(first.kids[0].props.disabled, false)
   assert.deepEqual(rows.map((row) => row.props['data-tool']), HOST_DEFAULT_ALLOWED_TOOLS)
@@ -1050,13 +1180,13 @@ test('every row leads with the checkbox so a long name cannot scroll it out of t
 
 test('the search narrows the rows case-insensitively and explains an empty result', () => {
   const panel = mountAllowed(
-    fakeScope({ initial: { toolCatalog: ['read', 'edit', 'ops_read_files', 'read_image', 'acp_read_original_image'] } }),
+    fakeScope({ initial: { toolCatalog: ['proxy_status', 'edit', 'acp_status'] } }),
   )
-  panel.search().props.onChange({ target: { value: 'READ' } })
+  panel.search().props.onChange({ target: { value: 'STATUS' } })
   assert.deepEqual(
     panel.rows().map((row) => row.props['data-tool']),
-    // `session_event_read` is a shipped row, so it comes first; the catalog extras follow sorted.
-    ['session_event_read', 'acp_read_original_image', 'ops_read_files', 'read', 'read_image'],
+    // The shipped `delegate_status` row comes first; the matching catalog extras remain sorted.
+    ['delegate_status', 'acp_status', 'proxy_status'],
   )
   panel.search().props.onChange({ target: { value: 'zzz' } })
   assert.deepEqual(panel.rows(), [])
@@ -1072,7 +1202,7 @@ test('a tool published by another plugin is listed, searchable and unchecked', a
   assert.equal(rows[0].kids[0].props.type, 'checkbox')
   assert.equal(rows[0].kids[0].props.checked, false, 'a new tool starts disabled')
 
-  // Checking it writes the name into the whitelist, on top of the shipped twelve.
+  // Checking it writes the name into the whitelist, on top of the nine shipped tools.
   await rows[0].kids[0].props.onChange({ target: { checked: true } })
   assert.deepEqual(plain(scope.calls[0].ops), [
     { op: 'set', path: ['allowedTools'], value: [...HOST_DEFAULT_ALLOWED_TOOLS, 'mcp__demo__ping'] },
@@ -1115,7 +1245,7 @@ test('a name a profile checked but the catalog does not list is still a row', as
   assert.deepEqual(plain(scope.calls[0].ops), [{ op: 'unset', path: ['allowedTools'] }])
 })
 
-test('reset unsets the whitelist so the shipped twelve apply again', async () => {
+test('reset unsets the whitelist so the nine shipped tools apply again', async () => {
   const scope = fakeScope({ initial: { allowedTools: ['delegate'] } })
   const panel = mountAllowed(scope)
   assert.equal(panel.button().kids[0], 'allowed.reset')
@@ -1142,43 +1272,627 @@ test('a rejected write is reported without dropping the stored state', async () 
   const panel = mountAllowed(scope)
   const row = () => panel.rows().find((entry) => entry.props['data-tool'] === 'delegate')
   await row().kids[0].props.onChange({ target: { checked: false } })
-  const alert = nodes(panel.view.tree).find((node) => node.props?.role === 'alert')
-  assert.match(alert.kids[0], /settings changed/)
+  assert.match(panel.alert(), /settings changed/)
   assert.equal(row().kids[0].props.checked, true)
 })
 
-test('the popover is two columns, the original panel then the allowed tools column', () => {
-  const scopes = { main: fakeScope(), worker: fakeScope(), orch: fakeScope() }
-  const view = mount(T.RoutePicker, {
-    t,
-    scopes,
-    orch: scopes.orch,
-    loadCatalog: async () => ({ ok: true, value: { groups: [] } }),
+const settleSessionPanel = () => new Promise((resolve) => setImmediate(resolve))
+const sessionDefaults = (allowedTools = []) => ({
+  enabled: true, worktreeIsolationEnabled: true, readOnlyEnabled: false, peerReadOnlyConsultEnabled: false,
+  mainRoute: null, workerRoute: null, superviseIntervalSeconds: 600, superviseMaxNoticesPerChild: 3,
+  superviseUnlimited: false, allowedTools,
+})
+const sessionState = (sessionId, enabled, allowedTools = [], revision = 0, storageReady = true, patch = {}) => ({
+  sessionId, enabled, allowedTools, config: { ...sessionDefaults(allowedTools), ...patch }, revision, storageReady,
+})
+const changeBox = (box, checked) => box.props.onChange({ target: { checked } })
+
+function deferredSessionResult() {
+  let resolve, reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
+test('the slot mounts the strict session Remote before any call and releases it exactly once', async () => {
+  const mounted = deferredSessionResult()
+  const effects = []
+  let register, unmounted = 0
+  const calls = []
+  const ctx = {
+    effect: (setup) => effects.push(setup()),
+    configForms: { get: () => fakeScope() },
+    locale: { register() {} },
+    slots: { inject: (_name, callback) => callback(), register: (spec) => { register = spec } },
+    remote: {
+      $mount: (contribution) => {
+        assert.equal(contribution.package, '@sshirkit/dsh-orchestrator')
+        const expected = createSessionToolsDescriptors()
+        assert.deepEqual(plain(contribution.descriptors), plain(expected))
+        assert.deepEqual(plain(contribution.descriptors.map(({ method }) => method)), ['get', 'set', 'setConfig', 'clear'])
+        for (const [i, descriptor] of expected.entries()) {
+          const client = contribution.descriptors[i]
+          for (const [j, param] of descriptor.parameters.entries()) {
+            const parse = client.parameters[j].codec.create().parse
+            const sample = { sessionId: 'S1', allowedTools: ['a', 'a', 'b'], config: { allowedTools: ['a', 'b'], readOnlyEnabled: true }, expectedRevision: 1 }[param.name]
+            assert.deepEqual(plain(parse(fromWire(sample))), plain(param.codec.create().parse(sample)))
+            assert.throws(() => parse(undefined), { name: 'TypeError' })
+          }
+          const parse = client.result.create().parse
+          const sample = sessionState('S1', false)
+          assert.deepEqual(plain(parse(fromWire(sample))), descriptor.result.create().parse(sample))
+          assert.throws(() => parse(fromWire({ ...sample, unexpected: true })), { name: 'TypeError' })
+          assert.throws(() => parse(fromWire({ ...sample, allowedTools: ['mismatch'] })), { name: 'TypeError' })
+        }
+        return mounted.promise
+      },
+      orchestratorSession: {
+        get: async (id) => { calls.push(id); return { ok: true, value: sessionState(id, false) } },
+      },
+    },
+  }
+  mod.apply(ctx)
+  const { sessionRemote, sessionId } = register.inject('S1')
+  assert.equal(sessionId, 'S1')
+  const response = sessionRemote.call('get', sessionId)
+  await settleSessionPanel()
+  assert.deepEqual(calls, [])
+  mounted.resolve(async () => { unmounted += 1 })
+  assert.equal((await response).sessionId, 'S1')
+  assert.deepEqual(calls, ['S1'])
+  for (const dispose of effects) if (typeof dispose === 'function') await dispose()
+  await sessionRemote.dispose()
+  assert.equal(unmounted, 1)
+  await assert.rejects(sessionRemote.call('get', 'S1'), /unavailable/)
+  assert.deepEqual(calls, ['S1'])
+})
+
+function strictSessionCordis(service, { fiberDisposal = Promise.resolve(), scopeError } = {}) {
+  const scope = fakeScope({ initial: { allowedTools: ['delegate'] } })
+  const registration = deferredSessionResult()
+  const activation = deferredSessionResult()
+  const events = []
+  const effects = []
+  let entry, dictionaries, bind, disposeScope
+  let registered = false
+  const ctx = {
+    effect: (setup) => effects.push(setup()),
+    configForms: { get: () => scope },
+    locale: { register: (_ns, translations) => { dictionaries = translations } },
+    slots: {
+      inject: (_name, callback) => callback(),
+      register: (spec, component) => { entry = { spec, component } },
+    },
+    get(name) {
+      assert.equal(name, 'modelDirectories')
+    },
+    remote: {
+      session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }) },
+      async $mount() {
+        events.push('mount')
+        await registration.promise
+        registered = true
+        return async () => {
+          events.push('unmount')
+          registered = false
+        }
+      },
+      get orchestratorSession() {
+        events.push('parent guard')
+        throw new Error('cannot get property "remote.orchestratorSession" without inject')
+      },
+    },
+    inject(names, callback) {
+      assert.deepEqual(plain(names), ['remote.orchestratorSession'])
+      assert.equal(registered, true)
+      events.push('inject')
+      bind = () => callback({
+        remote: {
+          get orchestratorSession() {
+            assert.equal(registered, true)
+            if (scopeError) throw scopeError
+            events.push('bind')
+            return service
+          },
+        },
+        on(event, listener) {
+          assert.equal(event, 'dispose')
+          disposeScope = listener
+        },
+      })
+      return {
+        then: (resolve, reject) => activation.promise.then(resolve, reject),
+        async dispose() {
+          events.push('dispose inject')
+          await fiberDisposal
+          disposeScope?.()
+          activation.resolve()
+          events.push('disposed inject')
+        },
+      }
+    },
+  }
+  mod.apply(ctx)
+  assert.equal(entry.spec.name, 'conversation.input.right')
+  const props = entry.spec.inject('S1')
+  return {
+    scope, registration, activation, events,
+    sessionRemote: props.sessionRemote,
+    bind: () => bind(),
+    loseScope: () => disposeScope(),
+    dispose: () => effects.find((entry) => typeof entry === 'function')(),
+    open(locale) {
+      const t = (key) => dictionaries[locale][key]
+      const view = mount(entry.component, { ...props, t })
+      nodes(view.tree).find((node) => node.type === 'button').props.onClick()
+      const panel = mountAllowed(scope, {}, view)
+      return { ...panel, close: panel.view.unmount }
+    },
+  }
+}
+
+test('the desktop slot waits for the guarded Cordis injection and writes only to the session', async (context) => {
+  const calls = []
+  const fiberDisposal = deferredSessionResult()
+  let rejectClear = true
+  const host = strictSessionCordis({
+    async get(id) {
+      calls.push(['get', id])
+      return { ok: true, value: sessionState(id, false, [], 4) }
+    },
+    async setConfig(id, config, revision) {
+      calls.push(['setConfig', id, plain(config), revision])
+      return { ok: true, value: sessionState(id, true, config.allowedTools, 5, true, config) }
+    },
+    async clear(id, revision) {
+      calls.push(['clear', id, revision])
+      if (rejectClear) return { ok: false, error: new Error('session clear refused') }
+      return { ok: true, value: sessionState(id, false, [], 6) }
+    },
+  }, { fiberDisposal: fiberDisposal.promise })
+  const panel = host.open('en')
+  context.after(async () => {
+    panel.close()
+    host.registration.resolve()
+    fiberDisposal.resolve()
+    await host.dispose()
   })
-  // The popover only exists while open; the trigger is the only button before that.
-  nodes(view.tree).find((node) => node.type === 'button').props.onClick()
-  const dialog = nodes(view.tree).find((node) => node.props?.role === 'dialog')
-  assert.ok(dialog)
-  assert.equal(dialog.kids.length, 2)
+
+  await settleSessionPanel()
+  assert.deepEqual(host.events, ['mount'])
+  assert.deepEqual(calls, [])
+  assert.equal(panel.session().props.disabled, true)
+  assert.equal(panel.alert(), undefined)
+  host.registration.resolve()
+  await settleSessionPanel()
+  assert.deepEqual(host.events, ['mount', 'inject'])
+  assert.deepEqual(calls, [])
+  assert.equal(panel.session().props.disabled, true)
+  assert.equal(panel.alert(), undefined)
+
+  host.bind()
+  await settleSessionPanel()
+  assert.deepEqual(calls, [])
+  assert.equal(panel.session().props.disabled, true)
+  host.activation.resolve()
+  await settleSessionPanel()
+  assert.deepEqual(calls, [['get', 'S1']])
+  assert.equal(panel.session().props.disabled, false)
+  assert.equal(panel.session().props.checked, false)
+  assert.equal(panel.alert(), undefined)
+
+  const saving = changeBox(panel.session(), true)
+  assert.equal(panel.session().props.disabled, true)
+  await saving
+  assert.equal(panel.session().props.checked, true)
+  await changeBox(panel.session(), false)
+  assert.equal(panel.alert(), 'session clear refused')
+  assert.equal(panel.session().props.checked, true)
+  assert.deepEqual(host.scope.calls, [])
+  rejectClear = false
+  await changeBox(panel.session(), false)
+  assert.equal(panel.alert(), undefined)
+  assert.equal(panel.session().props.checked, false)
+  assert.deepEqual(calls, [['get', 'S1'], ['setConfig', 'S1', sessionDefaults(['delegate']), 4], ['clear', 'S1', 5], ['clear', 'S1', 5]])
+  assert.deepEqual(host.scope.calls, [])
+
+  host.loseScope()
+  await assert.rejects(host.sessionRemote.call('get', 'S1'), /Remote is unavailable/)
+  const closing = host.dispose()
+  assert.equal(host.dispose(), closing)
+  await settleSessionPanel()
+  assert.deepEqual(host.events, ['mount', 'inject', 'bind', 'dispose inject'])
+  fiberDisposal.resolve()
+  await closing
+  await host.dispose()
+  assert.deepEqual(host.events, ['mount', 'inject', 'bind', 'dispose inject', 'disposed inject', 'unmount'])
+})
+
+test('the session capsule uses the same switch and accessible labels in both locales', async (context) => {
+  const host = strictSessionCordis({ async get(id) { return { ok: true, value: sessionState(id, false) } } })
+  host.registration.resolve()
+  await settleSessionPanel()
+  host.bind()
+  host.activation.resolve()
+  context.after(host.dispose)
+  for (const [locale, label, status] of [
+    ['zh', '仅当前会话', '继承全局默认；编辑将修改全局设置。'],
+    ['en', 'Only for this session', 'Inherits global defaults; edits change the global settings.'],
+  ]) {
+    const panel = host.open(locale)
+    const container = panel.sessionRow()
+    assert.equal(container.type, 'div')
+    const [row, hint] = container.kids
+    assert.equal(row.type, 'div')
+    assert.equal(row.props.style.display, 'flex')
+    assert.equal(row.props.style.alignItems, 'center')
+    assert.equal(row.props.style.justifyContent, 'space-between')
+    assert.ok(row.props.style.gap)
+    const [title, control, more] = row.kids
+    assert.equal(title.type, 'span')
+    assert.equal(title.kids[0], label)
+    assert.notEqual(row.props.style.flexWrap, 'wrap', 'the More button stays on the first line')
+    assert.equal(title.props.style.overflowWrap, 'anywhere')
+    assert.equal(more.type, 'button')
+    assert.equal(more.kids[0], locale === 'en' ? 'More' : '更多')
+    assert.equal(more.props.style.marginInlineStart, 'auto')
+    assert.equal(more.props.style.alignSelf, 'flex-start')
+    assert.equal(title.props.style.fontWeight, 600)
+    assert.notEqual(title.props.style.fontStyle, 'italic')
+    assert.equal(control.type, T.EnableSwitch)
+    const switchView = mountSwitch(control.props)
+    const rendered = switchView.view.tree
+    assert.equal(rendered.type, 'label')
+    const expanded = { ...container, kids: [{ ...row, kids: [title, rendered] }, hint] }
+    assert.deepEqual(nodes(expanded).filter((node) => node.type === 'label'), [rendered])
+    assert.equal(panel.session().props['aria-label'], label)
+    assert.equal(switchView.track().props.style.borderRadius, '999px')
+    await settleSessionPanel()
+    assert.equal(panel.sessionRow().kids[1].kids[0], status)
+    panel.close()
+  }
+})
+
+test('disposing during child injection settles pending requests and ignores a late callback', async () => {
+  const host = strictSessionCordis({ get() { assert.fail('disposal must prevent the request') } })
+  host.registration.resolve()
+  const request = host.sessionRemote.call('get', 'S1')
+  await settleSessionPanel()
+  assert.deepEqual(host.events, ['mount', 'inject'])
+  // The callback has bound the service, but the fork can still be activating at disposal.
+  host.bind()
+  await host.dispose()
+  await assert.rejects(request, /Remote is unavailable/)
+  host.bind()
+  assert.deepEqual(host.events, ['mount', 'inject', 'bind', 'dispose inject', 'disposed inject', 'unmount'])
+})
+
+test('a failed scoped binding reports the error and releases both Cordis handles', async () => {
+  const host = strictSessionCordis({}, { scopeError: new Error('scope rejected the service') })
+  host.registration.resolve()
+  const request = host.sessionRemote.call('get', 'S1')
+  await settleSessionPanel()
+  host.bind()
+  await assert.rejects(request, /scope rejected the service/)
+  await settleSessionPanel()
+  assert.deepEqual(host.events, ['mount', 'inject', 'dispose inject', 'disposed inject', 'unmount'])
+  await host.dispose()
+})
+
+test('a failed injection activation reports the error and releases both Cordis handles', async () => {
+  const host = strictSessionCordis({})
+  host.registration.resolve()
+  const request = host.sessionRemote.call('get', 'S1')
+  await settleSessionPanel()
+  host.activation.reject(new Error('fiber activation failed'))
+  await assert.rejects(request, /fiber activation failed/)
+  await host.dispose()
+  assert.deepEqual(host.events, ['mount', 'inject', 'dispose inject', 'disposed inject', 'unmount'])
+})
+
+test('an injection that never calls back times out and releases both Cordis handles', async () => {
+  const host = strictSessionCordis({})
+  host.registration.resolve()
+  const request = host.sessionRemote.call('get', 'S1')
+  const timerCount = timers.length
+  await settleSessionPanel()
+  const [timeout] = timers.slice(timerCount)
+  assert.ok(timeout.ms > 0)
+  timeout.fn()
+  await assert.rejects(request, /Timed out waiting for Session tools Remote injection/)
+  await host.dispose()
+  assert.deepEqual(host.events, ['mount', 'inject', 'dispose inject', 'disposed inject', 'unmount'])
+})
+
+test('disposing during Remote registration still releases the returned asynchronous disposer', async () => {
+  const mounted = deferredSessionResult()
+  let released = 0
+  const remote = T.mountSessionRemote({
+    remote: { $mount: () => mounted.promise },
+    inject() { assert.fail('disposal must prevent child injection') },
+  })
+  await Promise.resolve()
+  const request = remote.call('get', 'S1')
+  const closing = remote.dispose()
+  assert.equal(remote.dispose(), closing)
+  await assert.rejects(request, /Remote is unavailable/)
+  assert.equal(released, 0)
+  mounted.resolve(async () => { released += 1 })
+  await closing
+  assert.equal(released, 1)
+})
+
+test('a context without inject can look up the session Remote with get', async () => {
+  const calls = []
+  const remote = T.mountSessionRemote({
+    remote: {
+      async $mount() { return async () => {} },
+      get orchestratorSession() { assert.fail('ctx.get should supply the service') },
+    },
+    get(name) {
+      calls.push(name)
+      return { async get(id) { return { ok: true, value: sessionState(id, false) } } }
+    },
+  })
+  assert.equal((await remote.call('get', 'S1')).sessionId, 'S1')
+  assert.deepEqual(calls, ['remote.orchestratorSession'])
+  await remote.dispose()
+})
+
+test('only for this session snapshots and edits all ten settings without writing global config', async (t) => {
+  const defaults = {
+    enabled: true, worktreeIsolationEnabled: true, readOnlyEnabled: false, peerReadOnlyConsultEnabled: false,
+    mainRoute: { provider: 'global', model: 'main', reasoningEffort: 'low' },
+    workerRoute: { provider: 'global', model: 'worker' },
+    superviseIntervalSeconds: 1200, superviseMaxNoticesPerChild: 3, superviseUnlimited: false,
+    allowedTools: ['delegate'],
+  }
+  const scopes = {
+    main: fakeScope({ initial: { provider: 'global', model: 'main', reasoningEffort: 'low' } }),
+    worker: fakeScope({ initial: { workerProvider: 'global', workerModel: 'worker' } }),
+    orch: fakeScope({ initial: { allowedTools: ['delegate'], superviseIntervalSeconds: 1200 } }),
+  }
+  let state = sessionState('A', false, [], 4)
+  const calls = []
+  const sessionRemote = { async call(method, ...args) {
+    calls.push(plain([method, ...args]))
+    if (method === 'get') return state
+    if (method === 'clear') return sessionState('A', false, [], state.revision + 1)
+    assert.equal(method, 'setConfig')
+    assert.equal(args[2], state.revision)
+    const config = { ...state.config, ...plain(args[1]) }
+    state = sessionState('A', true, config.allowedTools, state.revision + 1, true, config)
+    return state
+  } }
+  const picker = mountPicker({ scopes, sessionId: 'A', sessionRemote })
+  picker.open()
+  const panel = mountAllowed(scopes.orch, {}, picker.view)
+  t.after(panel.view.unmount)
+  assert.equal(panel.session().props.disabled, true)
+  await settleSessionPanel()
+  assert.equal(panel.session().props.disabled, false)
+  await changeBox(panel.session(), true)
+  assert.equal(panel.session().props.checked, true)
+  assert.deepEqual(state.config, defaults)
+
+  const field = (name) => nodes(picker.view.tree).find((node) => node.props?.field === name)
+  const row = (which) => nodes(picker.view.tree).find((node) => node.type === T.RouteRow && node.props.label === 'route.' + which)
+  await field('enabled').props.onChange(false)
+  await row('main').props.onChange({ provider: 'session', model: 'main', effort: 'high' })
+  await row('worker').props.onChange({ provider: 'session', model: 'worker', effort: '' })
+  const interval = mountPickerChild(picker.view, (node) => node.type === T.SuperviseIntervalField)
+  const count = mountPickerChild(picker.view, (node) => node.type === T.SuperviseCountField)
+  t.after(interval.unmount)
+  t.after(count.unmount)
+  for (const [fieldView, value] of [[interval, '1800'], [count, '7']]) {
+    const input = () => nodes(fieldView.tree).find((node) => node.type === 'input')
+    input().props.onChange({ target: { value } })
+    await input().props.onBlur()
+  }
+  await nodes(count.tree).find((node) => node.type === T.EnableSwitch).props.onChange(true)
+  panel.more().props.onClick()
+  const more = mountPickerChild(picker.view, (node) => node.type === T.MoreSettingsPanel)
+  t.after(more.unmount)
+  for (const [key, value] of [['worktreeIsolationEnabled', false], ['readOnlyEnabled', true], ['peerReadOnlyConsultEnabled', true]]) {
+    await nodes(more.tree).find((node) => node.props?.field === key).props.onChange(value)
+    assert.equal(nodes(more.tree).find((node) => node.props?.field === key).props.checked, value)
+  }
+  await changeBox(panel.box('orchestrate'), true)
+
+  const patches = [
+    { enabled: false },
+    { mainRoute: { provider: 'session', model: 'main', reasoningEffort: 'high' } },
+    { workerRoute: { provider: 'session', model: 'worker' } },
+    { superviseIntervalSeconds: 1800 }, { superviseMaxNoticesPerChild: 7 }, { superviseUnlimited: true },
+    { worktreeIsolationEnabled: false }, { readOnlyEnabled: true }, { peerReadOnlyConsultEnabled: true },
+    { allowedTools: ['delegate', 'orchestrate'] },
+  ]
+  assert.deepEqual(calls, [['get', 'A'], ['setConfig', 'A', defaults, 4],
+    ...patches.map((patch, index) => ['setConfig', 'A', patch, index + 5])])
+  assert.deepEqual(state.config, Object.assign({}, defaults, ...patches))
+  scopes.orch.externalSet({ allowedTools: ['compress'], superviseIntervalSeconds: 2400 })
+  scopes.main.externalSet({ model: 'latest' })
+  assert.equal(row('main').props.route.model, 'main')
+  await panel.button().props.onClick()
+  assert.deepEqual(calls.at(-1), ['setConfig', 'A', { allowedTools: ['compress'] }, 15])
+  assert.deepEqual(state.config, Object.assign({}, defaults, ...patches, { allowedTools: ['compress'] }))
+  assert.equal(panel.box('compress').props.checked, true)
+  await changeBox(panel.session(), false)
+  assert.deepEqual(calls.at(-1), ['clear', 'A', 16])
+  assert.equal(panel.session().props.checked, false)
+  assert.equal(row('main').props.route.model, 'latest')
+  assert.equal(row('worker').props.route.provider, 'global')
+  assert.equal(nodes(interval.tree).find((node) => node.type === 'input').props.value, '2400')
+  assert.deepEqual(Object.values(scopes).flatMap((scope) => scope.calls), [])
+})
+
+test('the Dispatch switch displays the last confirmed session value while writes are pending', async (t) => {
+  const snapshot = deferredSessionResult()
+  const field = deferredSessionResult()
+  const global = fakeScope()
+  const calls = []
+  const panel = mountAllowed(global, { sessionId: 'blank-A', sessionRemote: {
+    async call(method, id, patch, revision) {
+      if (method === 'get') return sessionState(id, false, [], 1)
+      calls.push({ method, id, patch: plain(patch), revision })
+      return calls.length === 1 ? snapshot.promise : field.promise
+    },
+  } })
+  t.after(panel.view.unmount)
+  const dispatch = () => nodes(panel.picker.tree).find((node) => node.props?.field === 'enabled').props
+  await settleSessionPanel()
+  const enabling = changeBox(panel.session(), true)
+  assert.equal(panel.session().props.checked, false)
+  assert.equal(dispatch().disabled, true)
+  snapshot.resolve(sessionState('blank-A', true, [], 2, true, calls[0].patch))
+  await enabling
+  assert.equal(panel.session().props.checked, true)
+  const disabling = dispatch().onChange(false)
+  assert.equal(dispatch().checked, true)
+  assert.equal(dispatch().disabled, true)
+  assert.deepEqual(calls[1], { method: 'setConfig', id: 'blank-A', patch: { enabled: false }, revision: 2 })
+  field.resolve(sessionState('blank-A', true, [], 3, true, { ...calls[0].patch, enabled: false }))
+  await disabling
+  assert.equal(dispatch().checked, false)
+  assert.equal(dispatch().disabled, false)
+  assert.deepEqual(global.calls, [])
+})
+
+test('unavailable session storage disables the session switch and preserves explicit global editing', async () => {
+  const reject = new Error('session query failed')
+  const mountFailure = T.mountSessionRemote({ remote: { $mount: async () => { throw new Error('mount refused') } } })
+  for (const [sessionId, sessionRemote, message] of [
+    ['', mountFailure, 'allowed.sessionMissing'],
+    ['A', mountFailure, 'mount refused'],
+    ['A', { call: async () => { throw reject } }, 'session query failed'],
+    ['A', { call: async () => sessionState('A', false, [], 0, false) }, 'allowed.sessionStorage'],
+  ]) {
+    const scope = fakeScope()
+    const panel = mountAllowed(scope, { sessionId, sessionRemote })
+    await settleSessionPanel()
+    assert.equal(panel.alert(), message)
+    assert.equal(panel.session().props.disabled, true)
+    assert.equal(panel.box('delegate').props.disabled, false)
+    await changeBox(panel.session(), true)
+    assert.equal(panel.session().props.checked, false)
+    assert.deepEqual(scope.calls, [])
+    await changeBox(panel.box('delegate'), false)
+    assert.equal(scope.calls.length, 1)
+    panel.view.unmount()
+  }
+})
+
+test('a failed session edit stays local, and a failed global mutate is reported', async () => {
+  const scope = fakeScope()
+  scope.mutate = async () => false
+  const sessionRemote = { async call(method, id) {
+    if (method === 'get') return sessionState(id, id === 'A', ['delegate'], 3)
+    throw { code: 'STORAGE_WRITE_FAILED', message: 'disk refused' }
+  } }
+  const panel = mountAllowed(scope, { sessionId: 'A', sessionRemote })
+  await settleSessionPanel()
+  await changeBox(panel.box('delegate'), false)
+  assert.equal(panel.alert(), 'disk refused')
+  assert.equal(panel.box('delegate').props.checked, true)
+  assert.equal(panel.session().props.checked, true)
+  panel.view.update({ sessionId: 'B' })
+  await settleSessionPanel()
+  assert.equal(panel.alert(), undefined)
+  await changeBox(panel.box('delegate'), false)
+  assert.equal(panel.alert(), 'route.saveFailed')
+  assert.equal(panel.box('delegate').props.checked, true)
+})
+
+test('late reads and writes cannot overwrite the new session loading, state or error', async () => {
+  const slowA = deferredSessionResult()
+  const slowBWrite = deferredSessionResult()
+  const calls = []
+  const sessionRemote = { async call(method, id) {
+    calls.push([method, id])
+    if (method === 'setConfig' && id === 'B') return slowBWrite.promise
+    if (id === 'A') return slowA.promise
+    if (id === 'B') return sessionState(id, true, ['compress'], 2)
+    throw new Error('C unavailable')
+  } }
+  const scope = fakeScope()
+  const panel = mountAllowed(scope, { sessionId: 'A', sessionRemote })
+  await settleSessionPanel()
+  panel.view.update({ sessionId: 'B' })
+  await settleSessionPanel()
+  assert.equal(panel.box('delegate').props.checked, false)
+  assert.equal(panel.box('compress').props.checked, true)
+  slowA.resolve(sessionState('A', true, ['delegate'], 9))
+  await settleSessionPanel()
+  assert.equal(panel.box('delegate').props.checked, false)
+  const saving = changeBox(panel.box('compress'), false)
+  panel.view.update({ sessionId: 'C' })
+  await settleSessionPanel()
+  slowBWrite.reject(new Error('stale B error'))
+  await saving
+  assert.equal(panel.alert(), 'C unavailable')
+  assert.equal(panel.session().props.disabled, true)
+  assert.deepEqual(calls, [['get', 'A'], ['get', 'B'], ['setConfig', 'B'], ['get', 'C']])
+  assert.deepEqual(scope.calls, [])
+})
+
+test('the main body portal keeps dispatch fields left and orders the right column by scope, heading and list', (t) => {
+  const panel = mountAllowed(fakeScope())
+  t.after(panel.view.unmount)
+  const portal = nodes(panel.picker.tree).find((node) => node.type === 'portal')
+  assert.equal(portal.props.target, fakeDocument.body)
+  const dialog = portal.kids[0]
+  assert.equal(dialog.props['data-panel'], 'orchestrator-settings')
   const [left, right] = dialog.kids
-  assert.equal(left.type, 'div')
-  assert.equal(left.props.style.width, '340px')
+  assert.equal(dialog.kids.length, 2)
   assert.match(left.props.style.borderRight, /^1px solid/)
   assert.equal(right.type, T.AllowedToolsPanel)
-  assert.equal(right.props.scope, scopes.orch)
-  // The enable row is label-then-switch, and the switch is the new component.
-  const switchRow = nodes(left).find((node) => node.type === T.EnableSwitch)
-  assert.ok(switchRow)
-  assert.equal(switchRow.props.label, 'route.enable')
-  // Both supervision fields live in the left column, interval first then the count.
-  const intervalField = nodes(left).find((node) => node.type === T.SuperviseIntervalField)
-  const countField = nodes(left).find((node) => node.type === T.SuperviseCountField)
-  assert.ok(intervalField)
-  assert.ok(countField)
-  assert.equal(intervalField.props.scope, scopes.orch)
-  assert.equal(countField.props.scope, scopes.orch)
-  assert.ok(nodes(left).indexOf(intervalField) < nodes(left).indexOf(countField))
-  view.unmount()
+  assert.equal(nodes(left).find((node) => node.props?.field === 'enabled').props.label, 'route.enable')
+  const settings = nodes(left).filter((node) => [T.SuperviseIntervalField, T.SuperviseCountField].includes(node.type))
+  assert.deepEqual(settings.map((node) => node.type), [T.SuperviseIntervalField, T.SuperviseCountField])
+  const [session, separator, heading, list] = panel.view.tree.kids
+  assert.equal(session.props['data-scope'], 'session-tools')
+  assert.ok(nodes(session).includes(panel.more()))
+  assert.equal(separator.props.role, 'separator')
+  assert.equal(heading.kids[0].kids[0], 'allowed.title')
+  assert.equal(heading.kids[1].kids[0], 'allowed.reset')
+  assert.equal(list.kids[0], panel.search())
+  assert.equal(list.kids[1].props.role, 'group')
+})
+
+test('more settings has a centered body portal and dismisses independently by Escape and backdrop', (t) => {
+  const panel = mountAllowed(fakeScope())
+  t.after(panel.view.unmount)
+  const main = () => nodes(panel.picker.tree).find((node) => node.props?.['data-panel'] === 'orchestrator-settings')
+  const more = () => nodes(panel.picker.tree).find((node) => node.type === T.MoreSettingsPanel)
+  assert.equal(more(), undefined)
+  panel.more().props.onClick()
+  assert.equal(panel.more().props['aria-expanded'], true)
+  const sub = mount(more().type, more().props)
+  t.after(sub.unmount)
+  const overlay = sub.tree.kids[0]
+  const dialog = overlay.kids[0]
+  assert.equal(sub.tree.props.target, fakeDocument.body)
+  assert.equal(overlay.props.style.placeItems, 'center')
+  assert.equal(dialog.props['data-panel'], 'more-settings')
+  assert.equal(dialog.props['aria-modal'], true)
+  assert.deepEqual(nodes(dialog).flatMap((node) => node.props?.field ?? []), [
+    'worktreeIsolationEnabled', 'readOnlyEnabled', 'peerReadOnlyConsultEnabled',
+  ])
+  const backdrop = {}
+  overlay.props.onClick({ target: {}, currentTarget: backdrop })
+  assert.ok(more())
+  let consumed = 0
+  const keydown = fakeDocument.listeners.filter(({ type }) => type === 'keydown').at(-1)
+  keydown.fn({ key: 'Escape', preventDefault() { consumed++ }, stopPropagation() { consumed++ } })
+  assert.equal(consumed, 2)
+  assert.equal(more(), undefined)
+  assert.ok(main())
+  panel.more().props.onClick()
+  const reopened = mount(more().type, more().props)
+  t.after(reopened.unmount)
+  reopened.tree.kids[0].props.onClick({ target: backdrop, currentTarget: backdrop })
+  assert.equal(more(), undefined)
+  assert.ok(main())
+  assert.equal(panel.more().props['aria-expanded'], false)
 })
 
 
@@ -1412,14 +2126,14 @@ test('the allowed-tools card fills the stretched column without reporting a cont
   const column = T.allowedColumnStyle
   assert.equal(column.contain, 'size')
   assert.equal(column.flexDirection, 'column')
-  assert.equal(column.width, '232px')
+  assert.equal(column.flex, '232 1 0px')
   assert.equal(column.minHeight, 0)
   const card = T.allowedListBoxStyle
   assert.equal(card.contain, 'size')
   // A definite pixel basis, not a percentage: `0%` degrades to `content` while the column's
   // own height is still indefinite, which is exactly the measurement being defended against.
   assert.equal(card.flex, '1 1 0px')
-  assert.equal(card.minHeight, 0)
+  assert.equal(card.minHeight, '84px')
   assert.equal(card.height, undefined)
   assert.equal(card.maxHeight, undefined)
   const list = T.allowedListStyle
@@ -1431,41 +2145,240 @@ test('the allowed-tools card fills the stretched column without reporting a cont
   assert.equal(T.panelStyle.alignItems, 'stretch')
   // A short window still cannot push the popover past the viewport, and the left column then
   // scrolls instead of being clipped.
-  assert.equal(T.panelStyle.maxHeight, 'calc(100vh - 96px)')
+  assert.equal(T.panelStyle.visibility, 'hidden')
   assert.equal(T.panelColumnStyle.display, 'grid')
   assert.equal(T.panelColumnStyle.overflowY, 'auto')
 })
 
-test('the popover height is capped to the room above its trigger, not just the viewport', () => {
-  // `100vh` alone let the top of the panel hang outside the window when the composer sat low:
-  // the panel opens upward, so the measured trigger position is the real ceiling.
-  assert.equal(T.panelStyleOf(null).maxHeight, 'calc(100vh - 96px)')
-  assert.equal(T.panelStyleOf(undefined).maxHeight, 'calc(100vh - 96px)')
-  const measure = T.panelStyleOf(417)
-  assert.equal(measure.maxHeight, '417px')
-  // Everything else stays the popover's own style, and the static one is not mutated.
-  assert.equal(measure.position, 'absolute')
+test('panel styles stay hidden pending measurement and use the measured fixed bounds', () => {
+  assert.equal(T.panelStyleOf(null), T.panelStyle)
+  const measure = T.panelStyleOf({ top: 80, left: 16, maxHeight: 417 })
+  assert.equal(measure.top, 80)
+  assert.equal(measure.left, 16)
+  assert.equal(measure.maxHeight, 417)
+  assert.equal(measure.position, 'fixed')
   assert.equal(measure.display, 'flex')
   assert.equal(measure.alignItems, 'stretch')
-  assert.equal(T.panelStyle.maxHeight, 'calc(100vh - 96px)')
+  assert.equal(measure.visibility, 'visible')
+  assert.equal(T.panelStyle.visibility, 'hidden')
 })
 
-test('the popover reserves the host top chrome, so its rounded top is never clipped', () => {
-  // A centred composer in an empty session: trigger.top 493 leaves 437px, which puts the panel's
-  // top edge at y = 48 — right under the session header — instead of the 8px that was being
-  // painted over the header's 48px and hiding "Enable dispatch mode" and "Allowed Tools".
-  assert.equal(T.panelRoom(493, 900), 437)
-  // A composer at the bottom of a live session has room for the whole panel, so the left column
-  // never needs to scroll there.
-  assert.equal(T.panelRoom(820, 900), 764)
-  // Floor and viewport guard still apply.
-  assert.equal(T.panelRoom(120, 900), 240)
-  assert.equal(T.panelRoom(4000, 900), 804)
-  assert.equal(T.panelRoom(undefined, 900), null)
+
+function modelGroups(name) {
+  return [{ id: 'provider', name: 'Provider', models: [{ id: name, name }] }]
+}
+
+function directoryForTest(initialGroups = modelGroups('old')) {
+  let snapshot = { groups: initialGroups, status: 'ready', error: null }
+  const listeners = new Set()
+  const store = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  return {
+    directory: { store },
+    push(next) {
+      snapshot = { ...snapshot, ...next }
+      for (const listener of [...listeners]) listener()
+    },
+    listenerCount: () => listeners.size,
+  }
+}
+
+function mountPicker({ directory, loadCatalog = async () => ({ ok: true, value: { groups: [] } }),
+  scopes = { main: fakeScope({ initial: { provider: 'provider', model: 'old' } }), worker: fakeScope(), orch: fakeScope() },
+  ...props
+} = {}) {
+  const view = mount(T.RoutePicker, {
+    t,
+    scopes,
+    orch: scopes.orch,
+    sessionId: 'S1',
+    modelDirectories: directory,
+    loadCatalog,
+    ...props,
+  })
+  const open = () => nodes(view.tree).find((node) => node.type === 'button').props.onClick()
+  return { view, scopes, open }
+}
+
+test('modelDirectories renders its groups without calling modelCatalog, updates both rows, and unsubscribes', () => {
+  const host = directoryForTest()
+  let calls = 0
+  const picker = mountPicker({
+    directory: { directoryFor: () => host.directory },
+    loadCatalog: async () => {
+      calls += 1
+      return { ok: true, value: { groups: modelGroups('rpc') } }
+    },
+  })
+  picker.open()
+  const rows = () => nodes(picker.view.tree).filter((node) => node.type === T.RouteRow)
+  assert.equal(rows().length, 2)
+  assert.equal(rows()[0].props.groups[0].models[0].id, 'old')
+  assert.equal(rows()[1].props.groups[0].models[0].id, 'old')
+  assert.equal(calls, 0)
+  host.push({ groups: modelGroups('new') })
+  assert.equal(rows()[0].props.groups[0].models[0].id, 'new')
+  assert.equal(rows()[1].props.groups[0].models[0].id, 'new')
+  assert.equal(host.listenerCount(), 1)
+  picker.view.unmount()
+  assert.equal(host.listenerCount(), 0)
+})
+
+test('missing modelDirectories reloads on each open and ignores late responses while retaining old groups on failure', async () => {
+  const responses = []
+  let calls = 0
+  const picker = mountPicker({
+    loadCatalog: () => {
+      calls += 1
+      return new Promise((resolve) => responses.push(resolve))
+    },
+  })
+  picker.open()
+  await Promise.resolve()
+  const first = responses.shift()
+  assert.equal(typeof first, 'function')
+  first({ ok: true, value: { groups: modelGroups('old') } })
+  await new Promise((resolve) => setImmediate(resolve))
+  const trigger = () => nodes(picker.view.tree).find((node) => node.type === 'button')
+  const models = () => nodes(picker.view.tree).filter((node) => node.type === T.RouteRow)[0].props.groups[0].models.map((model) => model.id)
+  assert.equal(calls, 1)
+  trigger().props.onClick()
+  trigger().props.onClick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls, 2)
+  const second = responses.shift()
+  assert.equal(typeof second, 'function')
+  second({ ok: true, value: { groups: modelGroups('new') } })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(models().includes('new'))
+  assert.equal(models().includes('old'), false)
+  trigger().props.onClick()
+  trigger().props.onClick()
+  await new Promise((resolve) => setImmediate(resolve))
+  const failed = responses.shift()
+  assert.equal(typeof failed, 'function')
+  failed({ ok: false })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.ok(models().includes('new'))
+  picker.view.unmount()
+})
+
+function mountPickerFromCordis({ directory, loadCatalog }) {
+  let entry
+  const main = fakeScope()
+  const config = fakeScope()
+  mod.apply({
+    effect: (fn) => fn(),
+    locale: { register: () => {} },
+    configForms: { get: (name) => name === T.MAIN.ns ? main : config },
+    remote: { session: { modelCatalog: loadCatalog } },
+    slots: {
+      inject: (_name, callback) => callback(),
+      register: (options, component) => { entry = { options, component } },
+    },
+    get(name) {
+      assert.equal(name, 'modelDirectories')
+      return directory
+    },
+    get modelDirectories() {
+      throw new Error('cannot get property "modelDirectories" without inject')
+    },
+  })
+  assert.equal(entry.options.name, 'conversation.input.right')
+  const view = mount(entry.component, { t, ...entry.options.inject('S1') })
+  const open = () => nodes(view.tree).find((node) => node.type === 'button').props.onClick()
+  const modelIds = () => nodes(view.tree)
+    .filter((node) => node.type === T.RouteRow)
+    .map((row) => row.props.groups[0].models[0].id)
+  return { view, open, modelIds }
+}
+
+test('Cordis optional lookup reaches the host model directory without reading the strict getter', () => {
+  const host = directoryForTest()
+  let rpcCalls = 0
+  const picker = mountPickerFromCordis({
+    directory: {
+      directoryFor(sessionId) {
+        assert.equal(sessionId, 'S1')
+        return host.directory
+      },
+    },
+    loadCatalog: async () => { rpcCalls += 1 },
+  })
+  picker.open()
+  assert.deepEqual(picker.modelIds(), ['old', 'old'])
+  host.push({ groups: modelGroups('new') })
+  assert.deepEqual(picker.modelIds(), ['new', 'new'])
+  assert.equal(rpcCalls, 0)
+  assert.equal(host.listenerCount(), 1)
+  picker.view.unmount()
+  assert.equal(host.listenerCount(), 0)
+})
+
+test('Cordis optional lookup keeps the RPC fallback when the directory service is absent', async () => {
+  let rpcCalls = 0
+  const picker = mountPickerFromCordis({
+    loadCatalog: async () => {
+      rpcCalls += 1
+      return { ok: true, value: { groups: modelGroups('rpc') } }
+    },
+  })
+  assert.equal(rpcCalls, 0)
+  picker.open()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(rpcCalls, 1)
+  assert.deepEqual(picker.modelIds(), ['rpc', 'rpc'])
+  picker.view.unmount()
+})
+
+test('the body portal respects the host top inset for centered and near-header triggers', (t) => {
+  const viewportHeight = 900
+  const topSafe = 92
+  const root = {}
+  const saved = { height: fakeWindow.innerHeight, width: fakeWindow.innerWidth, documentElement: fakeDocument.documentElement }
+  fakeWindow.innerHeight = viewportHeight
+  fakeWindow.innerWidth = 1200
+  fakeDocument.documentElement = root
+  fakeWindow.getComputedStyle = (element) => ({ getPropertyValue(name) {
+    assert.equal(element, root)
+    assert.equal(name, '--dsh-frame-overlay-top')
+    return topSafe + 'px'
+  } })
+  t.after(() => {
+    fakeWindow.innerHeight = saved.height
+    fakeWindow.innerWidth = saved.width
+    fakeDocument.documentElement = saved.documentElement
+    delete fakeWindow.getComputedStyle
+  })
+
+  for (const [top, side] of [[493, 'up'], [44, 'down']]) {
+    const picker = mountPicker({ sessionId: undefined })
+    t.after(picker.view.unmount)
+    const trigger = picker.view.tree.kids[0]
+    trigger.props.ref.current = { getBoundingClientRect: () => ({ top, bottom: top + 34, right: 680 }) }
+    picker.open()
+    const portal = nodes(picker.view.tree).find((node) => node.type === 'portal')
+    const dialog = portal.kids[0]
+    assert.equal(portal.props.target, fakeDocument.body)
+    assert.equal(dialog.props['data-side'], side)
+    assert.equal(dialog.props.style.top, topSafe)
+    assert.ok(dialog.props.style.top + dialog.props.style.maxHeight <= viewportHeight - 8)
+    assert.equal(dialog.props.style.visibility, 'visible')
+  }
+  const tiny = T.panelPlacement({ top: 140, bottom: 174, right: 680 }, 240, 1200, topSafe)
+  assert.equal(tiny.side, 'down')
+  assert.equal(tiny.maxHeight, 50)
+  assert.equal(tiny.top + tiny.maxHeight, 232)
+  assert.equal(T.panelRoom(undefined, viewportHeight), null)
   // A vertical scrollbar must never turn into a sideways one in the left column.
   assert.equal(T.panelColumnStyle.gridTemplateColumns, 'minmax(0, 1fr)')
   assert.equal(T.panelColumnStyle.overflowX, 'hidden')
   assert.equal(T.panelColumnStyle.overflowY, 'auto')
   assert.equal(T.panelColumnStyle.gap, '8px')
 })
-

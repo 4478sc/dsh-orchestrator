@@ -91,27 +91,37 @@ test('the tool is named orchestrate, takes optional route overrides and defaults
   assert.equal(definition.isConcurrencySafe(), true)
   assert.deepEqual(Object.keys(definition.parameters).sort(), [
     'cwd',
+    'isolation',
     'items',
     'maxConcurrency',
     'model',
     'provider',
+    'readOnly',
     'reasoning_effort',
     'stages',
+    'team_task_id',
     'writeScope',
   ])
   for (const key of ['provider', 'model', 'reasoning_effort']) {
     assert.equal('required' in definition.parameters[key], false)
   }
-  for (const key of ['provider', 'model']) {
-    assert.match(definition.parameters[key].description, /仅当用户显式点名/)
-  }
+  assert.match(definition.parameters.provider.description, /仅当用户显式点名.*与 model 同传/)
+  assert.match(definition.parameters.model.description, /与 provider 同传/)
   assert.match(definition.parameters.reasoning_effort.description, /仅当用户点名时才设置/)
-  // The batch-level declaration is required and has no default: every batch declares it.
-  assert.equal(definition.parameters.writeScope.required, true)
+  const stageParams = definition.parameters.stages.items.properties
+  for (const key of ['provider', 'model', 'reasoning_effort']) {
+    assert.equal(stageParams[key].type, 'string')
+    assert.equal('required' in stageParams[key], false)
+  }
+  assert.match(stageParams.provider.description, /仅当用户显式点名.*与 model 同传.*优先于批次/)
+  assert.match(stageParams.model.description, /与阶段 provider 同传.*优先于批次/)
+  assert.match(stageParams.reasoning_effort.description, /仅点名时随阶段 provider\/model 同传；不继承后备路由/)
+  assert.equal('required' in definition.parameters.writeScope, false)
   assert.equal('default' in definition.parameters.writeScope, false)
   assert.equal(definition.parameters.writeScope.type, 'array')
   assert.equal(definition.parameters.writeScope.items.type, 'string')
-  assert.match(definition.parameters.writeScope.description, /^必填/)
+  assert.equal(definition.parameters.readOnly.default, false)
+  assert.match(definition.parameters.writeScope.description, /^写任务必填/)
   assert.match(definition.parameters.writeScope.description, /write-scope-conflict/)
   assert.deepEqual(
     parseOrchestrateArgs({ items: [1], stages: [{ name: 's', prompt: 'p' }], writeScope: ['src/a.js'] }),
@@ -121,6 +131,7 @@ test('the tool is named orchestrate, takes optional route overrides and defaults
       stages: [{ name: 's', prompt: 'p' }],
       maxConcurrency: 4,
       writeScope: ['src/a.js'],
+      readOnly: false,
     },
   )
   assert.equal(parseOrchestrateArgs({ cwd: '  work  ', items: [1], stages: [{ name: 's', prompt: 'p' }] }).cwd, 'work')
@@ -148,13 +159,16 @@ test('every worker uses the configured route, caller delivery and the stage outp
   for (const spec of calls) {
     assert.equal(spec.provider, 'spawn')
     assert.equal(spec.delivery, 'caller')
-    assert.deepEqual(spec.request.agentOptions, ROUTE)
-    assert.deepEqual(spec.request.parent, { id: 'main' })
-    assert.equal(spec.request.cwd, 'work')
-    assert.equal(spec.request.maxDepth, 3)
-    assert.equal(JSON.stringify(spec.request).includes('"provider":"nexus-deepseek"'), true)
-    if (stageOf(spec) === 1) assert.deepEqual(spec.request.outputSchema, schema)
-    else assert.equal('outputSchema' in spec.request, false)
+    // DSH >= 0.2.2-rc.2 reads the spec flat: no `request` wrapper, no `name`.
+    assert.deepEqual(spec.agentOptions, ROUTE)
+    assert.deepEqual(spec.parent, { id: 'main' })
+    assert.equal(spec.cwd, 'work')
+    assert.equal(spec.maxDepth, 3)
+    assert.equal(JSON.stringify(spec).includes('"provider":"nexus-deepseek"'), true)
+    assert.equal('request' in spec, false)
+    assert.equal('name' in spec, false)
+    if (stageOf(spec) === 1) assert.deepEqual(spec.outputSchema, schema)
+    else assert.equal('outputSchema' in spec, false)
   }
 })
 
@@ -186,8 +200,15 @@ test('invalid arguments and stage schemas fail globally before any worker starts
     [{ items: [1], stages: [stage], cwd: '   ' }, /"cwd" must be a non-empty string/],
     [{ items: [1], stages: [stage], cwd: '\t\n' }, /"cwd" must be a non-empty string/],
     [{ items: [1], stages: [stage], extra: true }, /arguments has unknown field "extra"/],
-    [{ items: [1], stages: [{ ...stage, provider: 'nexus-deepseek' }] }, /stage 1 has unknown field "provider"/],
-    [{ items: [1], stages: [{ ...stage, model: 'deepseek-v4.1-flash' }] }, /stage 1 has unknown field "model"/],
+    [
+      { items: [1], stages: [{ ...stage, provider: 'nexus-deepseek' }] },
+      /orchestrate\.stages\[0\]: "provider" and "model" must be given together/,
+    ],
+    [
+      { items: [1], stages: [stage, { ...stage, model: 'deepseek-v4.1-flash' }], ...ROUTE },
+      /orchestrate\.stages\[1\]: "provider" and "model" must be given together/,
+    ],
+    [{ items: [1], stages: [{ ...stage, foo: true }] }, /stage 1 has unknown field "foo"/],
     // A batch is one write unit: per-stage scope is not part of the contract, and silently
     // accepting it would promise an isolation the first version does not provide.
     [{ items: [1], stages: [{ ...stage, writeScope: ['src/a.js'] }] }, /stage 1 has unknown field "writeScope"/],
@@ -273,10 +294,10 @@ test('a pipeline has no global barrier and feeds the previous stage output forwa
   assert.equal(events.indexOf('fast-stage2') < events.indexOf('slow-end'), true)
 
   const stage2 = calls.find((spec) => itemOf(spec) === 1 && stageOf(spec) === 1)
-  assert.match(stage2.request.prompt[0].text, /Verify\./)
-  assert.match(stage2.request.prompt[0].text, /"id":"b"/)
-  assert.match(stage2.request.prompt[0].text, /上一阶段 "extract" 输出 \(JSON\):/)
-  assert.match(stage2.request.prompt[0].text, /"i1s0"/)
+  assert.match(stage2.prompt[0].text, /Verify\./)
+  assert.match(stage2.prompt[0].text, /"id":"b"/)
+  assert.match(stage2.prompt[0].text, /上一阶段 "extract" 输出 \(JSON\):/)
+  assert.match(stage2.prompt[0].text, /"i1s0"/)
   assert.equal(result.results[1].output, 'fast')
 })
 
@@ -292,7 +313,7 @@ test('a structured result is used as-is and validated', async () => {
     exec(),
   )
   assert.deepEqual(result.results[0].output, { answer: 42 })
-  assert.equal(calls[0].request.outputSchema, schema)
+  assert.equal(calls[0].outputSchema, schema)
 })
 
 test('text that is strictly JSON falls back when there is no structured result', async () => {
@@ -659,16 +680,17 @@ test('readStageOutput handles text, a missing result, an empty result and text p
 })
 
 test('runOrchestration can be driven directly with a plan and a declared scope', async () => {
-  const { subagents } = trackedSubagents(async () => textResult('direct'))
+  const { subagents, calls } = trackedSubagents(async () => textResult('direct'))
   const result = await runOrchestration({
     plan: { cwd: undefined, items: [1], stages: [{ name: 's', prompt: 'p' }], maxConcurrency: 1 },
     parent: { id: 'main' },
-    route: ROUTE,
+    defaultRoute: ROUTE,
     maxDepth: 2,
     subagents,
     signal: new AbortController().signal,
     writeScope: TEST_SCOPE,
   })
+  assert.deepEqual(calls[0].agentOptions, ROUTE)
   assert.deepEqual(result, {
     kind: 'orchestration',
     agentsStarted: 1,
@@ -691,10 +713,136 @@ test('an explicit provider and model apply to every worker of the call and skip 
   )
   assert.equal(calls.length, 2)
   for (const spec of calls) {
-    assert.deepEqual(spec.request.agentOptions, { provider: 'nexus-claude', model: 'claude-opus-5.5' })
+    assert.deepEqual(spec.agentOptions, { provider: 'nexus-claude', model: 'claude-opus-5.5' })
   }
   assert.equal(result.agentsStarted, 2)
   assert.equal(result.errors.length, 0)
+})
+
+test('multiple items use each whole stage route before the batch or panel route', async () => {
+  const strong = { provider: 'strong-provider', model: 'strong-model', reasoningEffort: 'high' }
+  const light = { provider: 'light-provider', model: 'light-model' }
+  const panel = { ...ROUTE, reasoningEffort: 'medium' }
+  const batch = { provider: 'batch-provider', model: 'batch-model' }
+  const stages = [
+    {
+      name: 'reason',
+      prompt: 'p',
+      provider: ` ${strong.provider} `,
+      model: strong.model,
+      reasoning_effort: ' high ',
+    },
+    { name: 'fallback', prompt: 'p' },
+    { name: 'summarize', prompt: 'p', ...light },
+  ]
+
+  for (const [override, fallbackRoute] of [
+    [{ ...batch, reasoning_effort: 'low' }, { ...batch, reasoningEffort: 'low' }],
+    [batch, batch],
+    [{}, panel],
+  ]) {
+    const { subagents, calls } = trackedSubagents(async () => textResult('done'))
+    const result = await tool(cfg(panel.provider, panel.model, panel.reasoningEffort), subagents).execute(
+      { items: [1, 2], stages, ...override },
+      exec(),
+    )
+    assert.equal(calls.length, 6)
+    const expectedRoutes = [strong, fallbackRoute, light]
+    for (const itemIndex of [0, 1]) {
+      const itemRoutes = calls.filter((spec) => itemOf(spec) === itemIndex)
+      assert.deepEqual(itemRoutes.map(stageOf), [0, 1, 2])
+      assert.deepEqual(itemRoutes.map((spec) => spec.agentOptions), expectedRoutes)
+    }
+    assert.equal(result.agentsStarted, 6)
+    assert.deepEqual(result.errors, [])
+    assert.deepEqual(result.results, [
+      { index: 0, output: 'done', stopReason: 'completed' },
+      { index: 1, output: 'done', stopReason: 'completed' },
+    ])
+  }
+})
+
+test('all stages can override the route without reading an unconfigured panel', async () => {
+  const route = { provider: 'stage-provider', model: 'stage-model' }
+  const { subagents, calls } = trackedSubagents(async () => textResult('done'))
+  const result = await tool({}, subagents).execute(
+    {
+      items: [1],
+      stages: [
+        { name: 'one', prompt: 'p', ...route },
+        { name: 'two', prompt: 'p', ...route, reasoning_effort: 'high' },
+      ],
+    },
+    exec(),
+  )
+  assert.equal(result.agentsStarted, 2)
+  assert.deepEqual(calls.map((spec) => spec.agentOptions), [route, { ...route, reasoningEffort: 'high' }])
+})
+
+test('a stage needing an unconfigured panel route fails before creating a Worktree or acquiring a lease', async () => {
+  for (const isolation of ['worktree', 'shared']) {
+    const { subagents, calls } = trackedSubagents(async () => textResult('done'))
+    const attemptedWrites = []
+    const definition = createOrchestrateTool({
+      defineTool: (d) => d,
+      subagents,
+      config: cfg('', ''),
+      probeGitRepo: () => ({ isGit: true, headCommit: 'head' }),
+      worktrees: { create: () => attemptedWrites.push('worktree') },
+      leases: { acquire: () => attemptedWrites.push('lease') },
+    })
+    await assert.rejects(
+      () => definition.execute({
+        cwd: 'C:/repo',
+        items: [1, 2],
+        stages: [
+          { name: 'one', prompt: 'p', provider: 'stage-provider', model: 'stage-model' },
+          { name: 'two', prompt: 'p' },
+        ],
+        isolation,
+        writeScope: TEST_SCOPE,
+      }, exec()),
+      /worker route is not configured \(set workerProvider and workerModel\)/,
+    )
+    assert.deepEqual(attemptedWrites, [], isolation)
+    assert.equal(calls.length, 0, isolation)
+  }
+})
+
+test('an invalid batch override is rejected even when all stages override the route', async () => {
+  const { subagents, calls } = trackedSubagents(async () => textResult('done'))
+  await assert.rejects(
+    () => tool({}, subagents).execute({
+      items: [1],
+      stages: [{ name: 'one', prompt: 'p', provider: 'stage-provider', model: 'stage-model' }],
+      provider: 'batch-provider',
+    }, exec()),
+    /^Error: orchestrate: "provider" and "model" must be given together/,
+  )
+  assert.equal(calls.length, 0)
+})
+
+test('invalid stage route types and an effort-only route report the stage index without starting workers', async () => {
+  const route = { provider: 'stage-provider', model: 'stage-model' }
+  for (const [override, pattern] of [
+    [{ ...route, provider: 7 }, /orchestrate\.stages\[1\]: "provider" must be a string/],
+    [{ ...route, model: null }, /orchestrate\.stages\[1\]: "model" must be a string/],
+    [{ ...route, reasoning_effort: false }, /orchestrate\.stages\[1\]: "reasoning_effort" must be a string/],
+    [{ reasoning_effort: 'high' }, /orchestrate\.stages\[1\]: "provider" and "model" must be given together/],
+  ]) {
+    const { subagents, calls } = trackedSubagents(async () => textResult('done'))
+    await assert.rejects(
+      () => tool(cfg(), subagents).execute({
+        items: [1],
+        stages: [
+          { name: 'one', prompt: 'p', ...route },
+          { name: 'two', prompt: 'p', ...override },
+        ],
+      }, exec()),
+      pattern,
+    )
+    assert.equal(calls.length, 0, JSON.stringify(override))
+  }
 })
 
 test('provider and model must be given together, and no worker starts', async () => {
@@ -742,7 +890,7 @@ test('reasoning_effort passes through with the override for every worker', async
     },
     exec(),
   )
-  assert.deepEqual(calls[0].request.agentOptions, {
+  assert.deepEqual(calls[0].agentOptions, {
     provider: 'nexus-claude',
     model: 'claude-opus-5.5',
     reasoningEffort: 'high',
@@ -758,24 +906,24 @@ test('the description is a compact pipeline brief and does not repeat the main-a
     config: cfg(),
     allowedTools: ['delegate', 'orchestrate', 'todo_write'],
   })
-  assert.equal(definition.description.includes('主代理规则：主代理只负责规划'), false)
-  assert.equal(definition.description.includes('主代理可用工具'), false)
+  assert.equal(definition.description.includes('主代理仅规划'), false)
+  assert.equal(definition.description.includes('主代理白名单:'), false)
   assert.match(definition.description, /^主代理规则同 delegate/)
-  assert.match(definition.description, /按 item 派发子代理/)
-  assert.match(definition.description, /只有一个 stage 时即批量扇出/)
-  assert.match(definition.description, /不存在全局阶段屏障/)
-  assert.match(definition.description, /阶段指令、原始 item、上一阶段输出会一并给出/)
-  assert.match(definition.description, /所有子代理统一走配置的 worker 路由/)
-  assert.match(definition.description, /其输出是校验过的 JSON 对象/)
-  assert.match(definition.description, /置为 null 并记入 errors/)
-  assert.match(definition.description, /maxConcurrency 限制同时运行的子代理数/)
-  assert.match(definition.description, /可并发安全调用/)
-  // The route parameters carry the same one-line condition, where a model would be typed.
+  assert.match(definition.description, /每个 item 独立顺序执行 stages/)
+  assert.match(definition.parameters.stages.description, /单阶段即扇出/)
+  assert.match(definition.description, /无全局屏障/)
+  assert.match(definition.description, /阶段自动附带指令、原始 item 与上阶段输出/)
+  assert.match(definition.description, /声明 schema 的阶段输出校验过的 JSON，否则为文本/)
+  assert.match(definition.description, /失败项为 null，见 errors/)
+  assert.match(definition.parameters.maxConcurrency.description, /并发子代理上限/)
+  assert.match(definition.parameters.writeScope.description, /写任务必填/)
+  assert.match(definition.description, /Git 写任务每 item 一树，同 item 各阶段复用/)
+  assert.match(definition.description, /shared 模式整批一租约，冲突立即失败/)
+  assert.match(definition.description, /单任务用 delegate/)
+  assert.match(definition.parameters.provider.description, /仅当用户显式点名/)
   for (const param of ['provider', 'model']) {
     const description = definition.parameters[param].description
-    assert.match(description, /仅当用户显式点名/, param)
-    assert.match(description, /仅限本次派发，禁止复用历史轮次或摘要中的模型/, param)
-    assert.match(description, /严禁自行选择模型/, param)
+    assert.match(description, /省略走 worker 路由/, param)
   }
   assert.match(definition.parameters.reasoning_effort.description, /仅当用户点名时才设置/)
   assert.equal(definition.description.includes('takes no provider or model parameters'), false)
@@ -790,16 +938,19 @@ test('the description has no worker variant and does not follow the live whiteli
     allowedTools: ['delegate', 'orchestrate'],
   })
   assert.equal(bare.description, listed.description)
-  assert.match(bare.description, /按 item 派发子代理/)
+  assert.match(bare.description, /每个 item 独立顺序执行 stages/)
   assert.equal(bare.parameters.items.required, true)
   assert.deepEqual(Object.keys(bare.parameters).sort(), [
     'cwd',
+    'isolation',
     'items',
     'maxConcurrency',
     'model',
     'provider',
+    'readOnly',
     'reasoning_effort',
     'stages',
+    'team_task_id',
     'writeScope',
   ])
 })
@@ -943,6 +1094,40 @@ test('an aborted batch still releases its lease', async () => {
   assert.equal(leases.size, 0, 'abort must not leak the batch lease')
 })
 
+test('an aborted batch retains its lease until every late activation receipt is disposed', async () => {
+  const leases = createWriteLeases()
+  const controller = new AbortController()
+  const waiting = []
+  const disposing = []
+  const subagents = {
+    resolveMaxDepth: () => 3,
+    startActivation() {
+      return new Promise((resolve) => waiting.push(resolve))
+    },
+  }
+  const running = tool(cfg(), subagents, leases).execute(
+    { cwd: 'C:/repo', writeScope: ['src/a.js'], items: [1, 2], maxConcurrency: 2, stages: [{ name: 's', prompt: 'p' }] },
+    exec(controller.signal),
+  )
+  await waitUntil(() => waiting.length === 2)
+  controller.abort(new Error('cancel late workers'))
+  await assert.rejects(running, /cancel late workers/)
+  assert.equal(leases.size, 1)
+  for (const [index, receipt] of waiting.entries()) {
+    receipt({
+      childId: `late-${index}`,
+      result: Promise.resolve(textResult('ignored')),
+      dispose: () => new Promise((resolve) => disposing.push(resolve)),
+    })
+  }
+  await waitUntil(() => disposing.length === 2)
+  disposing[0]()
+  await delay(0)
+  assert.equal(leases.size, 1)
+  disposing[1]()
+  await waitUntil(() => leases.size === 0)
+})
+
 test('the declared scope reaches the worker prompt but never the result payload', async () => {
   const leases = createWriteLeases()
   const { subagents, calls } = trackedSubagents(async () => textResult('done'))
@@ -956,7 +1141,7 @@ test('the declared scope reaches the worker prompt but never the result payload'
     exec(),
   )
 
-  const prompt = calls[0].request.prompt[0].text
+  const prompt = calls[0].prompt[0].text
   assert.match(prompt, /本批次的写作用域/)
   assert.match(prompt, /C:\/repo\/src\/a\.js/)
   assert.match(prompt, /C:\/repo\/src\/b/, 'a directory claim is named as its normalized path')
@@ -987,4 +1172,33 @@ test('a batch without writeScope is refused with write-scope-missing and starts 
   }
   assert.equal(leases.size, 0, 'a refused batch claims nothing')
   assert.equal(calls.length, 0, 'a refused batch starts no worker')
+})
+
+test('when dispatch mode is off, orchestrate drops the main-agent rule lead and refuses execution', async () => {
+  let enabled = false
+  const leases = createWriteLeases()
+  const { subagents, calls } = trackedSubagents(async () => textResult('x'))
+  const definition = createOrchestrateTool({
+    defineTool: (d) => d,
+    subagents,
+    config: { ...cfg(), enabled: { get: () => enabled } },
+    leases,
+  })
+
+  assert.equal(definition.description.includes('主代理规则同 delegate'), false)
+  assert.match(definition.description, /^每个 item 独立顺序执行 stages/)
+
+  await assert.rejects(
+    () =>
+      definition.execute(
+        { cwd: 'C:/repo', writeScope: ['src/a.js'], items: [1], stages: [{ name: 's', prompt: 'p' }] },
+        exec(),
+      ),
+    /"orchestrate" is disabled while dispatch mode is off/,
+  )
+  assert.equal(leases.size, 0)
+  assert.equal(calls.length, 0)
+
+  enabled = true
+  assert.match(definition.description, /^主代理规则同 delegate/)
 })

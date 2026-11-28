@@ -45,17 +45,22 @@ test('buildActivation shapes the spawn request with the route and parent deliver
   assert.equal(spec.label, 'fix parser')
   assert.equal(spec.delivery, 'parent')
   assert.equal(spec.signal, signal)
-  assert.deepEqual(spec.request.prompt, [{ type: 'text', text: languageNote('do it') + 'do it' }])
-  assert.equal(spec.request.parent, parent)
-  assert.deepEqual(spec.request.agentOptions, route)
-  assert.equal(spec.request.maxDepth, 2)
-  assert.equal('cwd' in spec.request, false)
+  // DSH >= 0.2.2-rc.2 reads every field from the top level of the spec: there is no
+  // `request` wrapper any more, and `name` is never set (the host assigns `agent-N`).
+  assert.deepEqual(spec.prompt, [{ type: 'text', text: languageNote('do it') + 'do it' }])
+  assert.equal(spec.parent, parent)
+  assert.deepEqual(spec.agentOptions, route)
+  assert.equal(spec.maxDepth, 2)
+  assert.equal('cwd' in spec, false)
+  assert.equal('request' in spec, false)
+  assert.equal('name' in spec, false)
 })
 
 test('buildActivation passes cwd through and leaves out an undefined depth', () => {
   const spec = buildActivation({ args: { description: 'd', prompt: 'p', cwd: 'sub' }, parent: {}, route: {}, maxDepth: undefined })
-  assert.equal(spec.request.cwd, 'sub')
-  assert.equal('maxDepth' in spec.request, false)
+  assert.equal(spec.cwd, 'sub')
+  assert.equal('maxDepth' in spec, false)
+  assert.equal('request' in spec, false)
 })
 
 test('the worker header asks for a final summary instead of a send_message report', () => {
@@ -73,31 +78,35 @@ test('the tool is concurrency-safe, named delegate, and takes optional route ove
   assert.equal(tool.name, DELEGATE_TOOL)
   assert.equal(tool.isConcurrencySafe(), true)
   assert.deepEqual(Object.keys(tool.parameters).sort(), [
+    'allowNewReason',
     'cwd',
     'description',
+    'isolation',
     'model',
     'prompt',
     'provider',
+    'readOnly',
     'reasoning_effort',
+    'team_task_id',
     'writeScope',
   ])
   // The author dialect spells requiredness per property, not as a `required` array.
   assert.equal(tool.parameters.prompt.required, true)
   assert.equal(tool.parameters.description.required, true)
   assert.equal('required' in tool.parameters.cwd, false)
-  // The declaration is required now: nothing may fall back to the old undeclared path.
-  assert.equal(tool.parameters.writeScope.required, true)
+  // The schema allows omission only because execute also supports explicit read-only mode.
+  assert.equal('required' in tool.parameters.writeScope, false)
   assert.equal(tool.parameters.writeScope.type, 'array')
   assert.equal(tool.parameters.writeScope.items.type, 'string')
   assert.equal('default' in tool.parameters.writeScope, false)
-  assert.match(tool.parameters.writeScope.description, /^必填/)
+  assert.equal(tool.parameters.readOnly.default, false)
+  assert.match(tool.parameters.writeScope.description, /^写任务必填/)
   assert.match(tool.parameters.writeScope.description, /write-scope-conflict/)
   for (const key of ['provider', 'model', 'reasoning_effort']) {
     assert.equal('required' in tool.parameters[key], false)
   }
-  for (const key of ['provider', 'model']) {
-    assert.match(tool.parameters[key].description, /仅当用户显式点名/)
-  }
+  assert.match(tool.parameters.provider.description, /仅当用户显式点名.*与 model 同传/)
+  assert.match(tool.parameters.model.description, /与 provider 同传/)
   assert.match(tool.parameters.reasoning_effort.description, /仅当用户点名时才设置/)
 })
 
@@ -167,7 +176,7 @@ test('execute reads the route per call, so a changed route applies to the next d
   const subagents = {
     resolveMaxDepth: () => 2,
     startActivation: async (spec) => {
-      seen.push(spec.request.agentOptions)
+      seen.push(spec.agentOptions)
       return { childId: 'child-' + seen.length }
     },
   }
@@ -275,7 +284,7 @@ function recordingTool(config) {
   const subagents = {
     resolveMaxDepth: () => 1,
     startActivation: async (spec) => {
-      seen.push(spec.request.agentOptions)
+      seen.push(spec.agentOptions)
       return { childId: 'child-' + seen.length }
     },
   }
@@ -346,7 +355,7 @@ test('reasoning_effort passes through with the override and is trimmed', async (
 test('the description keeps the main-agent rule, the whitelist and the execute contract', () => {
   // The rule names exactly what the gate lets through, so the test drives it with a
   // whitelist rather than a deny list: every other tool is blocked by not being named.
-  const allowed = ['delegate', 'orchestrate', 'todo_write']
+  const allowed = ['delegate', 'orchestrate', 'delegate_status', 'todo_write']
   const tool = createDelegateTool({
     defineTool: (d) => d,
     subagents: {},
@@ -355,54 +364,54 @@ test('the description keeps the main-agent rule, the whitelist and the execute c
     allowedTools: allowed,
   })
   assert.equal(tool.description.startsWith(mainAgentRule(allowed)), true)
-  assert.match(tool.description, /主代理可用工具（白名单驱动，其余全部禁用）: delegate, orchestrate, todo_write。/)
+  assert.match(tool.description, /主代理白名单: delegate, orchestrate, delegate_status, todo_write。/)
   // The planning-only rule, in one dense Chinese paragraph.
-  assert.match(tool.description, /主代理规则：主代理只负责规划/)
-  assert.match(tool.description, /都只在子代理中通过 delegate（单个任务）或 orchestrate（同构批量）执行/)
-  assert.match(tool.description, /也不为试探可用性调用一次/)
-  assert.match(tool.description, /子代理不受门禁限制/)
-  assert.match(tool.description, /新会话或压缩后无需重新确认/)
-  assert.match(tool.description, /独立任务在同一消息内并发派发/)
-  assert.match(tool.description, /无需并行时等待子代理完成再进行后续操作/)
-  assert.match(tool.description, /不要轮询其状态/)
-  assert.match(tool.description, /也不要为同一任务重复派发/)
-  assert.match(tool.description, /主代理可以直接调用 compress/)
-  // The retry contract: the plugin's own notice text and the A/B-only answer.
-  assert.match(tool.description, /插件会在同一会话自动重试/)
-  assert.match(tool.description, /结果为空时先确认插件状态，不要立即重派/)
-  assert.match(tool.description, /2 分钟内连续 3 次快速断联（插件自动重试 2 次）/)
-  assert.ok(
-    tool.description.includes(
-      '【插件重试｜子代理 <id>】它在 2 分钟内连续 3 次快速断联（failed before it finished / It left no closing message），插件已停止自动重试',
-    ),
-  )
-  assert.match(tool.description, /只提供通知中的 A\/B 选项（A 派生新子代理重做 \/ B 更换子代理模型后重试）并等待用户答复/)
-  assert.match(tool.description, /不要建议继续唤醒旧子代理/)
-  assert.match(tool.description, /未经用户选择 A 不要另派子代理重复工作/)
-  assert.match(tool.description, /也不要私自换模型重发/)
-  // run_code cannot reach the host, and the route override is opt-in per dispatch.
-  assert.match(tool.description, /严禁通过 run_code 触达宿主/)
-  assert.match(tool.description, /禁用 import\/require\/process\/fetch\/eval/)
-  assert.match(tool.description, /run_code 内只能调用 delegate 和 orchestrate/)
-  assert.match(tool.description, /仅当当前用户消息显式点名时才传 provider\/model\/reasoning_effort/)
-  assert.match(tool.description, /点名的模型仅限本次派发/)
-  assert.match(tool.description, /严禁复用历史轮次、历史派发或摘要中的模型/)
-  assert.match(tool.description, /严禁假定未声明的默认模型/)
+  assert.match(tool.description, /主代理仅规划/)
+  assert.match(tool.description, /读写、命令和检索均交给子代理/)
+  assert.match(tool.description, /勿试探隐藏工具/)
+  assert.match(tool.description, /优先 send_message 复用已有闲置子代理.*allowNewReason/)
+  assert.match(tool.description, /写任务每轮重取租约，冲突或锁树时停止，结束后释放租约/)
+  assert.match(tool.description, /已授权任务在新会话或压缩后直接继续/)
+  assert.match(tool.description, /独立任务同轮派发。delegate 派发或 send_message 告知后立即结束回合等待通知，勿轮询/)
+  assert.ok(tool.description.indexOf('优先 send_message') < tool.description.indexOf('独立任务同轮派发'))
+  // The retry contract.
+  assert.match(tool.description, /子代理无收尾中断时插件会自动重试，期间勿重派/)
+  assert.match(tool.description, /提示停止重试时按通知询问用户/)
+  // The route override contract and removed clauses.
+  assert.match(tool.description, /AGENTS\.md/)
+  assert.match(tool.description, /路由默认省略，勿猜或沿用历史/)
+  assert.match(tool.description, /当前指令优先且仅本次有效。provider\/model 成对，reasoning_effort 须点名并随该对/)
+  assert.equal(tool.description.includes('run_code'), false)
+  assert.equal(tool.description.includes('可直接调用 compress'), false)
+  // Separator space between rule and body when enabled.
+  assert.equal(tool.description.includes('。 Team 任务板只作对齐'), true)
   // The body's handoff contract.
-  assert.match(tool.description, /prompt 必须写清目标、允许修改的文件、验收命令与兜底方案/)
-  assert.match(tool.description, /按用户配置的 worker 路由运行/)
-  assert.match(tool.description, /结束时由运行时自动通知你/)
-  assert.match(tool.description, /严禁要求子代理调用 send_message 汇报结果/)
-  assert.match(tool.description, /收尾消息会在结束时自动送达/)
-  assert.match(tool.description, /严禁两个子代理修改同一文件/)
-  assert.match(tool.description, /省略该字段或声明为空数组都会被拒绝/)
-  assert.match(tool.description, /【插件巡检…】/)
-  // The route parameters carry the same one-line condition, where a model would be typed.
+  assert.match(tool.description, /prompt 须写清目标、允许修改的文件、验收命令与兜底方案。/)
+  assert.match(tool.description, /只读调研.*isolation: "shared".*不得修改文件/)
+  assert.match(tool.description, /立即返回子代理 ID 及宿主提供的 agentName，二者均可填 send_message\.agent。结束时自动通知/)
+  assert.match(tool.description, /严禁要求子代理用 send_message 汇报/)
+  assert.match(tool.description, /Worktree 不自动合回，须评审后显式合回或丢弃/)
+  assert.match(tool.description, /多个独立任务在同一轮并发发起；同构批量请用 orchestrate/)
+  assert.match(tool.parameters.provider.description, /AGENTS\.md/)
   for (const param of ['provider', 'model']) {
     const description = tool.parameters[param].description
-    assert.match(description, /仅限本次派发，禁止复用历史轮次或摘要中的模型/, param)
-    assert.match(description, /严禁自行选择模型/, param)
+    assert.match(description, /省略走 worker 路由/, param)
   }
+})
+
+test('the description only recommends delegate_status while it is on the live whitelist', () => {
+  let allowed = ['delegate', 'delegate_status']
+  const tool = createDelegateTool({
+    defineTool: (definition) => definition,
+    subagents: {},
+    config: cfg('p', 'm'),
+    leases: leases(),
+    allowedTools: () => allowed,
+  })
+
+  assert.match(tool.description, /delegate_status\(edit\) 更新，再用 send_message 唤醒/)
+  allowed = ['delegate']
+  assert.doesNotMatch(tool.description, /delegate_status/)
 })
 
 test('a delegated child no longer sees this tool, so there is no worker variant', () => {
@@ -415,9 +424,42 @@ test('a delegated child no longer sees this tool, so there is no worker variant'
     leases: leases(),
     allowedTools: ['delegate', 'orchestrate'],
   })
-  assert.match(tool.description, /主代理规则：主代理只负责规划/)
+  assert.match(tool.description, /主代理仅规划/)
   assert.equal('workerText' in tool, false)
-  for (const key of ['provider', 'model']) {
-    assert.match(tool.parameters[key].description, /仅当用户显式点名/)
+  assert.match(tool.parameters.provider.description, /仅当用户显式点名.*与 model 同传/)
+  assert.match(tool.parameters.model.description, /与 provider 同传/)
+})
+
+test('when dispatch mode is off, delegate drops the main-agent rule and refuses execution', async () => {
+  let enabled = false
+  let started = false
+  const leaseTable = leases()
+  const subagents = {
+    resolveMaxDepth: () => 1,
+    startActivation: async () => {
+      started = true
+      return { childId: 'child-1' }
+    },
   }
+  const tool = createDelegateTool({
+    defineTool: (d) => d,
+    subagents,
+    config: { ...cfg('p', 'm'), enabled: { get: () => enabled } },
+    leases: leaseTable,
+    allowedTools: ['delegate', 'orchestrate'],
+  })
+
+  assert.equal(tool.description.includes('主代理仅规划'), false)
+  assert.equal(tool.description.includes('主代理白名单:'), false)
+  assert.match(tool.description, /^Team 任务板只作对齐。派发单个独立任务/)
+
+  await assert.rejects(
+    () => tool.execute({ description: 'a', prompt: 'x', writeScope: SCOPE }, exec()),
+    /"delegate" is disabled while dispatch mode is off/,
+  )
+  assert.equal(started, false)
+  assert.equal(leaseTable.size, 0)
+
+  enabled = true
+  assert.match(tool.description, /^主代理仅规划/)
 })
