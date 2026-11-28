@@ -1,8 +1,12 @@
 {
-  "name": "dsh-orchestrator",
-  "version": "0.8.0",
-  "private": true,
+  "name": "@sshirkit/dsh-orchestrator",
+  "version": "1.0.6",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "description": "Main agent that plans and delegates work; orchestrate fans out with pipelines and structured results; long-running workers are supervised by reading session logs",
+  "icon": "./docs/images/plugin-icon.png",
   "type": "module",
   "exports": {
     ".": "./lib/index.js",
@@ -13,8 +17,9 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
-    "README.en.md",
-    "LICENSE"
+    "README.zh.md",
+    "LICENSE",
+    "docs/images"
   ],
   "dsh": {
     "bundle": {
@@ -32,9 +37,18 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "*",
-    "@deepseek-ai/dsh-tools": "*",
-    "zod": "*"
+    "@deepseek-ai/schemastery": ">=3.18.5 <4.0.0",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.2.2-rc.2 <0.2.3-0",
+    "@deepseek-ai/dsh-llm": ">=0.0.1-rc.5 <0.1.0 || >=0.2.2-rc.2 <0.2.3-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.2 <0.2.3-0"
   },
   "main": "lib/index.js",
   "scripts": {

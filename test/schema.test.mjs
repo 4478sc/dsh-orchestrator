@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createDelegateTool } from '../lib/delegate.js'
 import { createOrchestrateTool } from '../lib/orchestrate.js'
+import { createWorktreeManageTool } from '../lib/worktree-manage.js'
 import {
   SchemaError,
   assertObjectSchema,
@@ -77,12 +78,57 @@ function authorProblems(tool) {
   return problems
 }
 
+// e0b80bf input contract. Strip annotations on schema nodes, never the input named `description`.
+function parameterShapes(properties) {
+  return Object.fromEntries(Object.entries(properties).map(([key, node]) => [key, shape(node)]))
+  function shape({ description, properties, items, ...rest }) {
+    if (properties) rest.properties = parameterShapes(properties)
+    if (items) rest.items = shape(items)
+    return rest
+  }
+}
+
+test('both dispatch parameter schemas match the baseline apart from description text', () => {
+  const string = { type: 'string' }
+  const requiredString = { type: 'string', required: true }
+  const routes = { provider: string, model: string, reasoning_effort: string }
+  const common = {
+    cwd: string, writeScope: { type: 'array', items: string }, readOnly: { type: 'boolean', default: false },
+    isolation: { type: 'string', enum: ['auto', 'worktree', 'shared'] }, team_task_id: string, ...routes,
+  }
+  const deps = { defineTool: (d) => d, subagents: {}, config }
+  assert.deepEqual(parameterShapes(createDelegateTool(deps).parameters), {
+    ...common, description: requiredString, prompt: requiredString, allowNewReason: string,
+  })
+  assert.deepEqual(parameterShapes(createOrchestrateTool(deps).parameters), {
+    ...common, items: { type: 'array', required: true, items: { type: 'json' } },
+    stages: { type: 'array', required: true, items: {
+      type: 'object', additionalProperties: false, properties: {
+        name: requiredString, prompt: requiredString, schema: { type: 'object', additionalProperties: true }, ...routes,
+      },
+    } }, maxConcurrency: { type: 'integer' },
+  })
+})
+
+function assertIsolationParameter(tool) {
+  const isolation = tool.parameters.isolation
+  assert.equal(isolation.type, 'string')
+  assert.deepEqual(isolation.enum, ['auto', 'worktree', 'shared'])
+  assert.match(isolation.description, /auto 按设置/)
+  assert.equal('required' in isolation, false)
+}
+
 test('delegate schemas stay inside the host author dialect', () => {
   const tool = createDelegateTool({ defineTool: (d) => d, subagents: {}, config })
   assert.deepEqual(authorProblems(tool), [])
   assert.equal(tool.parameters.description.required, true)
   assert.equal(tool.parameters.prompt.required, true)
-  assert.equal(tool.parameters.writeScope.required, true)
+  assert.equal(tool.parameters.team_task_id.type, 'string')
+  assert.equal('required' in tool.parameters.team_task_id, false)
+  assert.equal('required' in tool.parameters.writeScope, false)
+  assert.equal(tool.parameters.readOnly.type, 'boolean')
+  assert.equal(tool.parameters.allowNewReason.type, 'string')
+  assertIsolationParameter(tool)
   assert.equal('required' in tool.parameters.cwd, false)
   assert.equal(JSON.stringify(tool.parameters).includes('"required":['), false)
   assert.equal(JSON.stringify(tool.output.schema).includes('"required":['), false)
@@ -93,38 +139,54 @@ test('orchestrate schemas stay inside the host author dialect and expose the sta
   assert.deepEqual(authorProblems(tool), [])
   assert.deepEqual(Object.keys(tool.parameters).sort(), [
     'cwd',
+    'isolation',
     'items',
     'maxConcurrency',
     'model',
     'provider',
+    'readOnly',
     'reasoning_effort',
     'stages',
+    'team_task_id',
     'writeScope',
   ])
   assert.equal(tool.parameters.items.required, true)
   assert.equal(tool.parameters.items.items.type, 'json')
   assert.equal(tool.parameters.stages.required, true)
-  // The batch scope is required, has no default and no minItems — the same conventions
-  // as `delegate`, so a batch without a declaration is refused.
+  // Conditional requiredness is runtime-validated identically by both tools.
   assert.equal(tool.parameters.writeScope.type, 'array')
   assert.equal(tool.parameters.writeScope.items.type, 'string')
-  assert.equal(tool.parameters.writeScope.required, true)
+  assert.equal('required' in tool.parameters.writeScope, false)
+  assert.equal(tool.parameters.readOnly.type, 'boolean')
+  assertIsolationParameter(tool)
   assert.equal('default' in tool.parameters.writeScope, false)
   const stage = tool.parameters.stages.items
   assert.equal(stage.type, 'object')
-  assert.deepEqual(Object.keys(stage.properties).sort(), ['name', 'prompt', 'schema'])
+  assert.deepEqual(Object.keys(stage.properties).sort(), [
+    'model', 'name', 'prompt', 'provider', 'reasoning_effort', 'schema',
+  ])
   assert.equal(stage.properties.name.required, true)
   assert.equal(stage.properties.prompt.required, true)
   assert.equal('required' in stage.properties.schema, false)
-  // A route override is spelled like the native subagent tool, and only the call accepts one.
-  for (const key of ['provider', 'model', 'reasoning_effort']) {
-    assert.equal(tool.parameters[key].type, 'string')
-    assert.equal('required' in tool.parameters[key], false)
+  // Issue #8 accepts the same optional route fields at the batch and stage levels.
+  for (const properties of [tool.parameters, stage.properties]) {
+    for (const key of ['provider', 'model', 'reasoning_effort']) {
+      assert.equal(properties[key].type, 'string')
+      assert.equal('required' in properties[key], false)
+    }
   }
-  const stageText = JSON.stringify(stage.properties)
-  assert.equal(stageText.includes('"provider"'), false)
-  assert.equal(stageText.includes('"model"'), false)
+  assert.equal(tool.parameters.team_task_id.type, 'string')
+  assert.equal('required' in tool.parameters.team_task_id, false)
   assert.equal(tool.isConcurrencySafe(), true)
+})
+
+test('worktree_manage schemas stay inside the host author dialect and expose review operations', () => {
+  const tool = createWorktreeManageTool()
+  assert.deepEqual(authorProblems(tool), [])
+  assert.equal(tool.parameters.action.required, true)
+  assert.deepEqual(tool.parameters.action.enum, ['list', 'inspect', 'merge', 'discard', 'prune'])
+  assert.deepEqual(tool.parameters.strategy.enum, ['merge', 'squash', 'ff-only'])
+  assert.equal(tool.parameters.force.default, false)
 })
 
 test('the raw stage-schema subset accepts object roots with the documented keywords', () => {
